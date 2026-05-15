@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS
+        "hello_world_main.c"
+        "dilithium/fips202.c"
+        "dilithium/ntt.c"
+        "dilithium/packing.c"
+        "dilithium/poly.c"
+        "dilithium/polyvec.c"
+        "dilithium/reduce.c"
+        "dilithium/rounding.c"
+        "dilithium/sign.c"
+        "dilithium/symmetric-shake.c"
+        "dilithium/randombytes_puf.c"
+    PRIV_REQUIRES
+        spi_flash nvs_flash esp_wifi esp_http_client esp_event esp_netif esp_timer
+    INCLUDE_DIRS
+        ""
+        "dilithium"
+)

@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ESP32 PUF Auth Dashboard</title>
+    <style>
+        :root {
+            --ink: #1d1b16;
+            --sand: #f4efe5;
+            --amber: #d77b2f;
+            --ember: #a84313;
+            --olive: #526047;
+            --mint: #dbe9db;
+            --card: rgba(255, 250, 241, 0.9);
+            --line: rgba(29, 27, 22, 0.12);
+        }
+
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: Georgia, "Palatino Linotype", serif;
+            color: var(--ink);
+            background:
+                radial-gradient(circle at top left, rgba(215, 123, 47, 0.22), transparent 35%),
+                radial-gradient(circle at bottom right, rgba(82, 96, 71, 0.18), transparent 28%),
+                linear-gradient(135deg, #f7f3ea 0%, #efe6d7 100%);
+            min-height: 100vh;
+        }
+
+        .shell {
+            max-width: 1280px;
+            margin: 0 auto;
+            padding: 28px 20px 40px;
+        }
+
+        .hero {
+            display: grid;
+            grid-template-columns: 1.3fr 0.9fr;
+            gap: 20px;
+            align-items: stretch;
+            margin-bottom: 22px;
+        }
+
+        .panel {
+            background: var(--card);
+            border: 1px solid var(--line);
+            border-radius: 24px;
+            box-shadow: 0 18px 40px rgba(46, 36, 21, 0.08);
+            backdrop-filter: blur(10px);
+        }
+
+        .hero-copy {
+            padding: 28px;
+        }
+
+        .eyebrow {
+            letter-spacing: 0.18em;
+            text-transform: uppercase;
+            font-size: 0.8rem;
+            color: var(--ember);
+            margin-bottom: 10px;
+        }
+
+        h1 {
+            font-size: clamp(2.4rem, 4vw, 4.4rem);
+            line-height: 0.98;
+            margin: 0 0 12px;
+            font-weight: 700;
+        }
+
+        .hero-copy p {
+            font-size: 1.05rem;
+            line-height: 1.6;
+            max-width: 58ch;
+            margin: 0;
+        }
+
+        .hero-stats {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 12px;
+            padding: 18px;
+        }
+
+        .stat {
+            border-radius: 18px;
+            padding: 18px;
+            background: linear-gradient(180deg, rgba(255,255,255,0.75), rgba(255,255,255,0.35));
+            border: 1px solid var(--line);
+        }
+
+        .stat-label {
+            font-size: 0.78rem;
+            text-transform: uppercase;
+            letter-spacing: 0.14em;
+            color: #6c5e47;
+            margin-bottom: 8px;
+        }
+
+        .stat-value {
+            font-size: 1.3rem;
+            font-weight: 700;
+            word-break: break-all;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: 1.05fr 0.95fr;
+            gap: 20px;
+        }
+
+        .section {
+            padding: 22px;
+        }
+
+        .section h2 {
+            margin: 0 0 14px;
+            font-size: 1.35rem;
+        }
+
+        .device-list, .challenge-list {
+            display: grid;
+            gap: 14px;
+        }
+
+        .device-card, .challenge-card {
+            border: 1px solid var(--line);
+            border-radius: 18px;
+            padding: 14px 16px;
+            background: rgba(255,255,255,0.62);
+        }
+
+        .mono {
+            font-family: "Cascadia Code", Consolas, monospace;
+            font-size: 0.92rem;
+            word-break: break-all;
+        }
+
+        .pill {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 0.8rem;
+            font-weight: 700;
+            margin-top: 10px;
+        }
+
+        .action-row {
+            margin-top: 10px;
+            display: flex;
+            gap: 8px;
+            align-items: center;
+        }
+
+        .btn {
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            padding: 6px 10px;
+            font-size: 0.82rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: transform 120ms ease, opacity 120ms ease;
+            background: rgba(255, 255, 255, 0.75);
+            color: var(--ink);
+        }
+
+        .btn:disabled {
+            cursor: not-allowed;
+            opacity: 0.55;
+        }
+
+        .btn:active {
+            transform: translateY(1px);
+        }
+
+        .btn-revoke {
+            border-color: rgba(122, 21, 21, 0.28);
+            background: #f8e8e8;
+            color: #7a1515;
+        }
+
+        .ok { background: #dfeeda; color: #284625; }
+        .warn { background: #ffe6d2; color: #7a3b11; }
+        .deny { background: #f4dada; color: #7a1515; }
+
+        .verify-box {
+            min-height: 220px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .big-status {
+            font-size: clamp(2rem, 3vw, 3.3rem);
+            line-height: 1;
+            margin: 6px 0 0;
+        }
+
+        .footnote {
+            margin-top: 18px;
+            font-size: 0.92rem;
+            color: #5e5547;
+            line-height: 1.5;
+        }
+
+        @media (max-width: 900px) {
+            .hero, .grid {
+                grid-template-columns: 1fr;
+            }
+            .hero-stats {
+                grid-template-columns: 1fr 1fr;
+            }
+        }
+
+        @media (max-width: 640px) {
+            .shell { padding: 16px 14px 28px; }
+            .hero-copy, .section { padding: 18px; }
+            .hero-stats { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+    <main class="shell">
+        <section class="hero">
+            <div class="panel hero-copy">
+                <div class="eyebrow">Phase 5 Dashboard</div>
+                <h1>ESP32 PUF to Blockchain Authentication</h1>
+                <p>
+                    This dashboard tracks the live state of the Flask verifier, the Ganache-backed
+                    device registry, active challenge messages, and the latest ML-DSA-44 verification result.
+                </p>
+            </div>
+            <div class="panel hero-stats">
+                <div class="stat">
+                    <div class="stat-label">Chain ID</div>
+                    <div class="stat-value" id="chain-id">-</div>
+                </div>
+                <div class="stat">
+                    <div class="stat-label">Current Block</div>
+                    <div class="stat-value" id="block-number">-</div>
+                </div>
+                <div class="stat">
+                    <div class="stat-label">Contract</div>
+                    <div class="stat-value mono" id="contract-address">-</div>
+                </div>
+                <div class="stat">
+                    <div class="stat-label">Registered Devices</div>
+                    <div class="stat-value" id="registered-count">-</div>
+                </div>
+            </div>
+        </section>
+
+        <section class="grid">
+            <div class="panel section">
+                <h2>Registered Devices</h2>
+                <div class="device-list" id="device-list"></div>
+            </div>
+
+            <div class="panel section verify-box">
+                <h2>Last Verification</h2>
+                <div id="verify-details">
+                    <div class="stat-label">Status</div>
+                    <div class="big-status" id="verify-status">Waiting for traffic</div>
+                    <div class="mono" id="verify-device"></div>
+                    <div class="mono" id="verify-challenge"></div>
+                    <div class="mono" id="verify-signature"></div>
+                </div>
+                <div class="footnote">
+                    Expected Phase 5 flow: register device public key on-chain, issue challenge,
+                    sign challenge on ESP32, verify signature against blockchain-stored public key.
+                </div>
+            </div>
+        </section>
+
+        <section class="panel section" style="margin-top:20px;">
+            <h2>Pending Challenges</h2>
+            <div class="challenge-list" id="challenge-list"></div>
+        </section>
+    </main>
+
+    <script>
+        async function revokeDevice(deviceAddress) {
+            const confirmed = window.confirm(`Revoke device ${deviceAddress}?`);
+            if (!confirmed) return;
+
+            const response = await fetch('/api/revoke-device', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ device_address: deviceAddress })
+            });
+
+            const payload = await response.json();
+            if (!response.ok || !payload.ok) {
+                const message = payload.error || payload.message || 'Revoke failed';
+                window.alert(`Revoke failed: ${message}`);
+                return;
+            }
+
+            await refreshDashboard();
+            window.alert(`Device revoked: ${payload.device_address}`);
+        }
+
+        async function refreshDashboard() {
+            const response = await fetch('/api/dashboard-state');
+            const data = await response.json();
+
+            document.getElementById('chain-id').textContent = data.blockchain.chain_id;
+            document.getElementById('block-number').textContent = data.blockchain.block_number;
+            document.getElementById('contract-address').textContent = data.blockchain.contract_address;
+            document.getElementById('registered-count').textContent = data.devices.length;
+
+            const deviceList = document.getElementById('device-list');
+            deviceList.innerHTML = '';
+            if (!data.devices.length) {
+                deviceList.innerHTML = '<div class="device-card">No devices registered yet.</div>';
+            } else {
+                for (const device of data.devices) {
+                    const item = document.createElement('div');
+                    item.className = 'device-card';
+                    item.innerHTML = `
+                        <strong>${device.label || 'Unnamed Device'}</strong>
+                        <div class="mono">${device.device_address}</div>
+                        <div>Registered at: ${new Date(device.registered_at * 1000).toLocaleString()}</div>
+                        <div>Key preview: <span class="mono">${device.public_key_preview || ''}</span></div>
+                        <span class="pill ${device.is_registered ? 'ok' : 'deny'}">${device.is_registered ? 'REGISTERED' : 'REVOKED'}</span>
+                        <div class="action-row">
+                            <button class="btn btn-revoke" data-device-address="${device.device_address}" ${device.is_registered ? '' : 'disabled'}>Revoke</button>
+                        </div>
+                    `;
+                    deviceList.appendChild(item);
+
+                    const revokeButton = item.querySelector('.btn-revoke');
+                    if (revokeButton && device.is_registered) {
+                        revokeButton.addEventListener('click', () => revokeDevice(device.device_address));
+                    }
+                }
+            }
+
+            const challengeList = document.getElementById('challenge-list');
+            challengeList.innerHTML = '';
+            const challenges = Object.entries(data.pending_challenges || {});
+            if (!challenges.length) {
+                challengeList.innerHTML = '<div class="challenge-card">No active challenges.</div>';
+            } else {
+                for (const [deviceId, record] of challenges) {
+                    const item = document.createElement('div');
+                    item.className = 'challenge-card';
+                    item.innerHTML = `
+                        <strong>${deviceId}</strong>
+                        <div class="mono">${record.challenge}</div>
+                        <div>Expires: ${new Date(record.expires_at * 1000).toLocaleTimeString()}</div>
+                        <span class="pill warn">PENDING</span>
+                    `;
+                    challengeList.appendChild(item);
+                }
+            }
+
+            const verification = data.last_verification;
+            const statusEl = document.getElementById('verify-status');
+            const deviceEl = document.getElementById('verify-device');
+            const challengeEl = document.getElementById('verify-challenge');
+            const signatureEl = document.getElementById('verify-signature');
+
+            if (!verification) {
+                statusEl.textContent = 'Waiting for traffic';
+                statusEl.style.color = '#6c5e47';
+                deviceEl.textContent = '';
+                challengeEl.textContent = '';
+                signatureEl.textContent = '';
+            } else {
+                statusEl.textContent = verification.verified ? 'ACCESS GRANTED' : 'ACCESS DENIED';
+                statusEl.style.color = verification.verified ? '#284625' : '#7a1515';
+                deviceEl.textContent = `Device: ${verification.device_id} (${verification.device_address})`;
+                challengeEl.textContent = `Challenge: ${verification.challenge}`;
+                signatureEl.textContent = `Signature preview: ${verification.signature_preview}`;
+            }
+        }
+
+        refreshDashboard();
+        setInterval(refreshDashboard, 2500);
+    </script>
+</body>
+</html>

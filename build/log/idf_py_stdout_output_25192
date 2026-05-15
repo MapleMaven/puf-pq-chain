@@ -1,0 +1,143 @@
+Command: C:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe C:\Espressif\frameworks\esp-idf-v5.5.3\tools/idf_monitor.py -p COM3 -b 115200 --toolchain-prefix xtensa-esp32-elf- --target esp32 --revision 0 C:\Users\kaush\OneDrive\Desktop\BTPTest\build\hello_world.elf C:\Users\kaush\OneDrive\Desktop\BTPTest\build\bootloader\bootloader.elf --force-color -m 'C:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe' 'C:\Espressif\frameworks\esp-idf-v5.5.3\tools\idf.py'
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POW�ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:6280
+load:0x40078000,len:15864
+load:0x40080400,len:3920
+entry 0x40080644
+[0;32mI (27) boot: ESP-IDF HEAD-HASH-NOTFOUND 2nd stage bootloader[0m
+[0;32mI (27) boot: compile time May 15 2026 11:11:13[0m
+[0;32mI (28) boot: Multicore bootloader[0m
+[0;32mI (30) boot: chip revision: v3.1[0m
+[0;32mI (33) boot.esp32: SPI Speed      : 40MHz[0m
+[0;32mI (36) boot.esp32: SPI Mode       : DIO[0m
+[0;32mI (40) boot.esp32: SPI Flash Size : 2MB[0m
+[0;32mI (43) boot: Enabling RNG early entropy source...[0m
+[0;32mI (48) boot: Partition Table:[0m
+[0;32mI (51) boot: ## Label            Usage          Type ST Offset   Length[0m
+[0;32mI (57) boot:  0 nvs              WiFi data        01 02 00009000 00006000[0m
+[0;32mI (63) boot:  1 phy_init         RF data          01 01 0000f000 00001000[0m
+[0;32mI (70) boot:  2 factory          factory app      00 00 00010000 00100000[0m
+[0;32mI (76) boot: End of partition table[0m
+[0;32mI (80) esp_image: segment 0: paddr=00010020 vaddr=3f400020 size=1e7e8h (124904) map[0m
+[0;32mI (130) esp_image: segment 1: paddr=0002e810 vaddr=3ffb0000 size=01808h (  6152) load[0m
+[0;32mI (132) esp_image: segment 2: paddr=00030020 vaddr=400d0020 size=9fe3ch (654908) map[0m
+[0;32mI (357) esp_image: segment 3: paddr=000cfe64 vaddr=3ffb1808 size=02b30h ( 11056) load[0m
+[0;32mI (362) esp_image: segment 4: paddr=000d299c vaddr=40080000 size=17ff8h ( 98296) load[0m
+[0;32mI (400) esp_image: segment 5: paddr=000ea99c vaddr=50000054 size=00020h (    32) load[0m
+[0;32mI (412) boot: Loaded app from partition at offset 0x10000[0m
+[0;32mI (412) boot: Disabling RNG early entropy source...[0m
+[0;32mI (423) cpu_start: Multicore app[0m
+[0;32mI (432) cpu_start: GPIO 3 and 1 are used as console UART I/O pins[0m
+[0;32mI (432) cpu_start: Pro cpu start user code[0m
+[0;32mI (432) cpu_start: cpu freq: 160000000 Hz[0m
+[0;32mI (434) app_init: Application information:[0m
+[0;32mI (438) app_init: Project name:     hello_world[0m
+[0;32mI (442) app_init: App version:      1[0m
+[0;32mI (445) app_init: Compile time:     May 15 2026 11:11:05[0m
+[0;32mI (450) app_init: ELF file SHA256:  4a64061b8...[0m
+[0;32mI (455) app_init: ESP-IDF:          HEAD-HASH-NOTFOUND[0m
+[0;32mI (459) efuse_init: Min chip rev:     v0.0[0m
+[0;32mI (463) efuse_init: Max chip rev:     v3.99 [0m
+[0;32mI (467) efuse_init: Chip rev:         v3.1[0m
+[0;32mI (471) heap_init: Initializing. RAM available for dynamic allocation:[0m
+[0;32mI (478) heap_init: At 3FFAE6E0 len 00001920 (6 KiB): DRAM[0m
+[0;32mI (482) heap_init: At 3FFB9B70 len 00026490 (153 KiB): DRAM[0m
+[0;32mI (488) heap_init: At 3FFE0440 len 00003AE0 (14 KiB): D/IRAM[0m
+[0;32mI (493) heap_init: At 3FFE4350 len 0001BCB0 (111 KiB): D/IRAM[0m
+[0;32mI (499) heap_init: At 40098000 len 00008000 (32 KiB): IRAM[0m
+[0;33mW (505) spi_flash: Detected boya flash chip but using generic driver. For optimal functionality, enable `SPI_FLASH_SUPPORT_BOYA_CHIP` in menuconfig[0m
+[0;32mI (517) spi_flash: detected chip: generic[0m
+[0;32mI (520) spi_flash: flash io: dio[0m
+[0;33mW (523) spi_flash: Detected size(4096k) larger than the size in the binary image header(2048k). Using the size in the binary image header.[0m
+[0;32mI (537) main_task: Started on CPU0[0m
+[0;32mI (547) main_task: Calling app_main()[0m
+
+[BOOT] PUF captured by constructor (RS corrected=3, decode_fail=0)
+[BOOT] Initialising NVS flash...
+[BOOT] Connecting to WiFi SSID: NSUT_WIFI
+[0;32mI (587) wifi:wifi driver task: 3ffc1cc4, prio:23, stack:6656, core=0[0m
+[0;32mI (597) wifi:wifi firmware version: 4df78f2[0m
+[0;32mI (597) wifi:wifi certification version: v7.0[0m
+[0;32mI (597) wifi:config NVS flash: enabled[0m
+[0;32mI (597) wifi:config nano formatting: disabled[0m
+[0;32mI (607) wifi:Init data frame dynamic rx buffer num: 32[0m
+[0;32mI (607) wifi:Init static rx mgmt buffer num: 5[0m
+[0;32mI (607) wifi:Init management short buffer num: 32[0m
+[0;32mI (617) wifi:Init dynamic tx buffer num: 32[0m
+[0;32mI (617) wifi:Init static rx buffer size: 1600[0m
+[0;32mI (627) wifi:Init static rx buffer num: 10[0m
+[0;32mI (627) wifi:Init dynamic rx buffer num: 32[0m
+[0;32mI (637) wifi_init: rx ba win: 6[0m
+[0;32mI (637) wifi_init: accept mbox: 6[0m
+[0;32mI (637) wifi_init: tcpip mbox: 32[0m
+[0;32mI (637) wifi_init: udp mbox: 6[0m
+[0;32mI (647) wifi_init: tcp mbox: 6[0m
+[0;32mI (647) wifi_init: tcp tx win: 5760[0m
+[0;32mI (647) wifi_init: tcp rx win: 5760[0m
+[0;32mI (647) wifi_init: tcp mss: 1440[0m
+[0;32mI (657) wifi_init: WiFi IRAM OP enabled[0m
+[0;32mI (657) wifi_init: WiFi RX IRAM OP enabled[0m
+[0;32mI (667) phy_init: phy_version 4863,a3a4459,Oct 28 2025,14:30:06[0m
+[0;32mI (747) wifi:mode : sta (00:4b:12:9a:25:8c)[0m
+[0;32mI (747) wifi:enable tsf[0m
+[0;32mI (757) wifi:Set ps type: 0, coexist: 0[0m
+
+[0;32mI (767) wifi:new:<1,0>, old:<1,0>, ap:<255,255>, sta:<1,0>, prof:1, snd_ch_cfg:0x0[0m
+[0;32mI (767) wifi:state: init -> auth (0xb0)[0m
+[0;32mI (777) wifi:state: auth -> assoc (0x0)[0m
+[0;32mI (787) wifi:state: assoc -> run (0x10)[0m
+[0;32mI (787) wifi:connected with NSUT_WIFI, aid = 69, channel 1, BW20, bssid = a8:f7:d9:09:ff:22[0m
+[0;32mI (787) wifi:security: Open Auth, phy: bgn, rssi: -69[0m
+[0;32mI (797) wifi:pm start, type: 0[0m
+
+[0;32mI (797) wifi:dp: 1, bi: 102400, li: 3, scale listen interval from 307200 us to 307200 us[0m
+[0;32mI (797) wifi:dp: 2, bi: 102400, li: 4, scale listen interval from 307200 us to 409600 us[0m
+[0;32mI (807) wifi:AP's beacon interval = 102400 us, DTIM period = 2[0m
+[0;32mI (1377) wifi:<ba-add>idx:0 (ifx:0, a8:f7:d9:09:ff:22), tid:0, ssn:0, winSize:64[0m
+[0;32mI (2427) esp_netif_handlers: sta ip: 10.100.162.235, mask: 255.255.0.0, gw: 10.100.0.1[0m
+[WiFi] Connected! IP: 10.100.162.235
+[BOOT] WiFi connected. Creating auth task (64 KB stack)...
+==============================================================
+  ESP32 PUF + ML-DSA-44 + BLOCKCHAIN NETWORK AUTH (Phase 5)
+==============================================================
+
+[STEP 1] PUF key (captured by constructor before heap init)...
+  RS parity bytes       : 16
+  RS corrected bytes    : 3
+  RS decode failures    : 0
+  PUF key ACCEPTED (RS(48,32), zero-storage).
+
+[STEP 2] Seeding ML-DSA-44 RNG with 32-byte PUF key...
+  RNG seeded. Same PUF -> same keypair every boot. No flash storage.
+  T_prng (SHAKE-256 PRNG seed) : 17 us (0.017 ms)
+  T_h    (SHAKE-256 hash)      : 830 us (0.830 ms)
+
+[STEP 3] Allocating crypto buffers...
+  pk=1312 B  sk=2560 B  sig=2420 B  heap free=150224 B
+
+[STEP 4] Generating ML-DSA-44 keypair...
+  Keypair generated. pk[0..15]: 184993cb47b062ac528c9805fc64fb7a...
+  T_kg   (ML-DSA-44 keygen)    : 25308 us (25.3 ms)
+
+[STEP 5] Hex-encoding 1312-byte public key for HTTP POST...
+  pk_hex ready (2624 chars).
+
+[STEP 6] POST http://10.100.162.65:5000/api/register-device
+[0;32mI (2537) main_task: Returned from app_main()[0m
+  HTTP 500
+  ERROR: Registration failed.
+  Response: <!doctype html>
+<html lang=en>
+  <head>
+    <title>web3.exceptions.BadFunctionCallOutput: Could not transact with/call contract function, is contract deployed correctly and chain synced?
+ // Werkzeug Debugger</title>
+    <link rel="stylesheet" href="?__debugger__=yes&amp;cmd=resource&amp;f=style.css">
+    <link rel="shortcut icon"
+        href="?__debugger__=yes&amp;cmd=resource&amp;f=console.png"

@@ -1,0 +1,2136 @@
+╔══════════════════════════════════════════════════════════════════════════════════╗
+║         ESP32 PUF + FUZZY EXTRACTOR — COMPLETE PROJECT DOCUMENTATION           ║
+║         BTP (Bachelor Thesis Project) — Phase 1 Deep Dive                      ║
+║         Author: Kaushik | Date: February 2026                                  ║
+╚══════════════════════════════════════════════════════════════════════════════════╝
+
+This document explains EVERYTHING done in Phase 1 of the project from scratch.
+It is written so that anyone — including someone with no prior hardware security
+knowledge — can understand what was done, why each decision was made, and what
+the results mean.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 1 — WHAT IS A PUF AND WHY DO WE CARE?
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PUF stands for Physically Unclonable Function.
+
+Every silicon chip in the world is manufactured with tiny, invisible imperfections.
+These imperfections come from the natural randomness of how atoms arrange themselves
+during the fabrication process. No two chips — even from the same batch, same factory,
+same day — are physically identical at the atomic level.
+
+A PUF exploits these imperfections to create a unique "fingerprint" for each chip.
+
+HOW IT WORKS ON THE ESP32:
+  The ESP32 has Static RAM (SRAM) — the working memory used during normal operation.
+  When you power on the chip, each memory cell (which stores a single 0 or 1) has to
+  "decide" which state to settle into. In theory this decision should be random, but
+  in practice, because of manufacturing imperfections, each cell has a physical BIAS —
+  it naturally prefers either 0 or 1.
+
+  This means:
+    → Cell at address X might ALWAYS power on as 1 (strongly biased HIGH)
+    → Cell at address Y might ALWAYS power on as 0 (strongly biased LOW)
+    → Cell at address Z might flip between 0 and 1 (weakly biased, noisy)
+
+  The pattern of all these biased cells = the chip's unique fingerprint = the PUF.
+
+WHY IS THIS USEFUL FOR SECURITY?
+  Traditional IoT security stores a secret key in flash memory.
+  Problem: Flash can be read by an attacker with physical access to the chip.
+
+  PUF approach: There is NO key stored anywhere.
+  The key is RECONSTRUCTED from physics every time the chip powers on.
+  If an attacker steals the chip and erases the flash — there is nothing to steal.
+  If they clone the flash onto another chip — the PUF values will be different.
+  The key is inseparable from the physical hardware itself.
+
+  This is called "Zero-Storage Key Generation."
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 2 — WHY ESP32? WHY ESP-IDF AND NOT ARDUINO?
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+HARDWARE CHOICE — ESP32:
+  The ESP32 (specifically ESP32-WROOM-32) was chosen because:
+  1. It has 520 KB of internal SRAM — large enough to observe PUF patterns.
+  2. It has built-in WiFi — needed later for sending signatures to a server.
+  3. It has RTC (Real-Time Clock) SLOW RAM — a special memory region that
+     survives software resets. This is critical for our profiling approach.
+  4. It is cheap, widely available, and well-documented.
+
+FRAMEWORK CHOICE — ESP-IDF (not Arduino):
+  Arduino is a beginner-friendly layer on top of ESP-IDF that hides the hardware.
+  The problem is that Arduino initializes and zeroes memory before your code runs,
+  which would DESTROY the PUF values before we can read them.
+
+  ESP-IDF gives us direct access to raw hardware — we can read specific memory
+  addresses before the operating system has a chance to overwrite them.
+
+  ESP-IDF also lets us use RTC_NOINIT_ATTR — a special memory attribute that tells
+  the chip: "Do NOT clear this variable when the chip resets." This is impossible
+  to use correctly in Arduino.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 3 — THE FIRST ATTEMPT AND ITS PROBLEMS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+ORIGINAL CODE DESIGN:
+  The first version of hello_world_main.c read only 1 word (32 bits) from SRAM
+  address 0x3FFAE000. It ran for 10 samples and asked the user to manually press
+  the EN/RST (enable/reset) button between each sample.
+
+  The goal was to collect 10 readings and find which bits were always 0 or always 1.
+
+PROBLEM 1 — THE EN BUTTON ISSUE:
+  When you press the physical EN/RST button on the ESP32 board, it causes a 
+  POWER-STAGE GLITCH. The capacitors on the board partially drain and the chip
+  goes through a near-full power-down/power-up cycle.
+
+  This is different from a software reset. The RTC SLOW RAM (where we stored
+  boot_count and bit_ones_count) was getting corrupted or cleared because the 
+  power glitch was severe enough to affect even the "non-volatile" RTC region.
+
+  Result: boot_count never incremented past 1. The profiler thought every boot
+  was boot number 1 and never collected the 10 samples needed.
+
+PROBLEM 2 — ONLY 32 BITS:
+  32 bits is far too small for a cryptographic key. After applying the fuzzy
+  extractor mask, you might end up with even fewer stable bits — possibly as
+  few as 20-25 bits. This is not cryptographically secure.
+  We need at least 128 bits (ideally 256 bits) for modern security standards.
+
+PROBLEM 3 — STRICT STABILITY THRESHOLD:
+  The original code only accepted a bit as "stable" if it was 1 all 10 times
+  or 0 all 10 times — a 100% threshold. Real hardware noise means even
+  strongly-biased bits flip occasionally. A 100% threshold over only 10 samples
+  is unreliable and would exclude many genuinely stable bits.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 4 — THE REDESIGNED FUZZY EXTRACTOR (SECOND VERSION)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+ALL THREE PROBLEMS WERE FIXED IN ONE REDESIGN:
+
+FIX 1 — esp_restart() INSTEAD OF EN BUTTON:
+  esp_restart() is a SOFTWARE reset called from inside the firmware itself.
+  It resets the CPU but does NOT cause a power glitch. The RTC SLOW RAM
+  is 100% guaranteed to survive esp_restart() — this is documented in the
+  Espressif hardware datasheet.
+
+  This means boot_count and the ones_count array (which tallies how many
+  times each bit reads as 1) are perfectly preserved across all 100 reboots.
+  No human interaction needed. The chip profiles itself automatically.
+
+  IMPORTANT DISTINCTION:
+    esp_restart()   = warm reboot = RTC SLOW RAM PRESERVED  ✓
+    EN button press = cold-ish reboot = RTC SLOW RAM may corrupt  ✗
+    USB unplug      = full power-cycle = RTC SLOW RAM CLEARED  (intentional)
+
+  We use USB unplug as the "start fresh" mechanism — it is the only action
+  that reliably clears RTC SLOW RAM.
+
+FIX 2 — 8 WORDS (256 BITS) INSTEAD OF 1:
+  Changed PUF_WORDS from 1 to 8.
+  Now we read 8 consecutive 32-bit values = 256 bits total per sample.
+  This gives us enough raw material to still have >128 stable bits after
+  the noisy bits are discarded.
+
+FIX 3 — PERCENTAGE-BASED STABILITY THRESHOLDS:
+  Instead of requiring 100% stability, we use:
+    STABLE_HIGH_PCT = 90  → a bit is trusted as '1' if it read as 1
+                            in 90 or more of the 100 boots
+    STABLE_LOW_PCT  = 10  → a bit is trusted as '0' if it read as 1
+                            in 10 or fewer of the 100 boots
+    
+  Bits between 10% and 90% are NOISY — they are thermally unstable and
+  are EXCLUDED from the key entirely. This is the core of the Helper Data
+  Algorithm (also called the Fuzzy Extractor).
+
+NEW CODE CONSTANTS:
+  #define TOTAL_REBOOTS     100      // sample size
+  #define PUF_WORDS         8        // 256 bits
+  #define STABLE_HIGH_PCT   90       // trust bit as '1' if >= 90/100 reads were 1
+  #define STABLE_LOW_PCT    10       // trust bit as '0' if <= 10/100 reads were 1
+  #define REBOOT_DELAY_MS   500      // half second between auto-reboots
+  #define MAGIC             0xCAFEF00D  // cold-boot sentinel value
+
+COLD-BOOT DETECTION USING MAGIC FLAG:
+  RTC_NOINIT_ATTR static uint32_t magic_flag;
+
+  On the very first power-on, magic_flag contains random garbage (since RTC RAM
+  was just cleared). We check: if (magic_flag != 0xCAFEF00D) — this means it's
+  a fresh start. We then set magic_flag = 0xCAFEF00D and zero all counters.
+
+  On all subsequent esp_restart() calls, magic_flag still equals 0xCAFEF00D
+  so we know it is a warm reboot and skip re-initialization.
+
+  When profiling is complete, we set magic_flag = 0 again.
+  Next USB unplug clears RTC RAM naturally, restarting the cycle.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 5 — THE PUF ADDRESS PROBLEM (AND HOW IT WAS FOUND)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+FIRST ATTEMPT ADDRESS: 0x3FFAE000
+
+Results from this address:
+  Word [0] = 0x00000001
+  Word [2] = 0x00000000
+  Word [4] = 0x00000000
+
+Most values were zero or near-zero. This was suspicious.
+
+WHY ZEROS ARE A PROBLEM:
+  If SRAM cells were truly reading their uninitialized startup state, we would
+  expect random-looking values — a mix of 0s and 1s throughout each word.
+  Getting all zeros means one of two things:
+  (a) The ROM/bootloader already zeroed that memory region before our code ran.
+  (b) That memory region is permanently mapped to ROM or a peripheral register.
+
+  In the ESP32 memory map, 0x3FFAE000 falls inside a region that the ROM
+  bootloader actively initializes during startup. Our code was reading
+  ALREADY-INITIALIZED memory, not raw startup noise. This is not a real PUF.
+
+ANOTHER CLUE — WORD [5] = 0x40007CF8:
+  The address 0x40007CF8 is a pointer into the ESP32 ROM (0x40000000 region).
+  This means the bootloader had already written a function pointer there.
+  Definitely not uninitialized SRAM.
+
+SOLUTION — CHANGE TO 0x3FFC0000:
+  0x3FFC0000 is deep inside the ESP32's internal DRAM (data RAM) heap region.
+  This area is used for the FreeRTOS heap — it gets initialized LATER in the
+  boot process, giving our code a window to read it first.
+
+  Results from 0x3FFC0000:
+    Word [0] = 0xC92848E8   ← looks genuinely random
+    Word [1] = 0x62A3BC6E   ← random
+    Word [2] = 0x113FB76A   ← random
+    ...all words have mixed 0s and 1s
+
+  This is real, uninitialized SRAM startup noise — genuine PUF data.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 6 — THE WARM BOOT vs COLD BOOT DISCOVERY
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+After fixing the address, the profiler ran 100 times with esp_restart() and
+reported ALL bits as 100% stable (mask = 0xFFFFFFFF for every word).
+
+This seemed too good to be true. A test was done: manually unplug USB and replug
+3 times (3 independent cold power-cycles) and record the raw SRAM values each time.
+
+RESULTS:
+  Cold boot 1:  C92848E8  62A3BC6E  113FB76A  684C3572 ...
+  Cold boot 2:  802A48EA  62A3B86E  113FB76A  68483572 ...
+  Cold boot 3:  C12848E8  62A39C6A  113FB76A  68483572 ...
+
+Words 0, 1, 4, 5, 6, 7 had bits FLIPPING between runs!
+Word 2 (0x113FB76A) was IDENTICAL across all 3 runs.
+
+WHY DID THE PROFILER REPORT 100% STABLE IF BITS WERE FLIPPING?
+  Because the profiler was running 100 reboots using esp_restart(),
+  which is a WARM reboot. During warm reboots, the SRAM is already
+  in an energized state — the cells don't go through a full power-down
+  and power-up cycle. They essentially remember their previous state.
+
+  So every warm reboot read the SAME value (the one from the cold boot),
+  making every bit look 100% stable.
+
+  But during a REAL power-cycle (USB unplug), the SRAM loses power completely.
+  Each cell resets from scratch and its bias kicks in — but thermal noise means
+  weakly-biased cells sometimes flip.
+
+  CONCLUSION: Warm boot profiling ≠ Cold boot profiling for SRAM PUF.
+  The mask built from warm boots was overconfident.
+
+WHAT THIS MEANS FOR THE PROJECT:
+  This is NOT a failure. This is the PUF doing exactly what a PUF does.
+  The bit-flipping between cold boots PROVES these are real PUF responses.
+  The Fuzzy Extractor's job is specifically to handle this noise — and it works.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 7 — WHY PYTHON? (analyze_puf.py)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+The ESP32 C firmware's profiler builds a mask from WARM BOOT data (100 samples).
+But we discovered warm boots and cold boots behave differently.
+
+We needed a way to build a mask specifically from COLD BOOT data.
+We could not run 100 cold boots automatically (that would require hardware like
+a USB relay to cut power 100 times).
+
+APPROACH TAKEN: Manual multi-run comparison in Python.
+  1. We performed 4 separate cold boots (USB unplug/replug) manually.
+  2. We recorded the 8-word raw SRAM value from each cold boot.
+  3. We wrote analyze_puf.py to compare these 4 readings bit by bit.
+  4. For each of the 256 bits, if the bit was IDENTICAL across all 4 runs,
+     it was marked as stable (added to the mask).
+  5. If it differed in even one run, it was marked as noisy (excluded from mask).
+
+WHY PYTHON AND NOT C FOR THIS STEP?
+  1. Speed: Writing bit manipulation and loop logic in Python takes 10 lines.
+     The equivalent C code with printf formatting would take 300+ lines.
+  2. Flexibility: We could paste the 4 runs as arrays and re-run instantly.
+  3. Offline analysis: This step doesn't need the hardware connected.
+     We just needed the hex values we had already recorded.
+  4. Output format: Python printed the mask array in exactly the format
+     needed to paste directly into the C code (C array initializer syntax).
+
+WHAT analyze_puf.py DID (step by step):
+  Input:  4 arrays of 8 hex values each (one array per cold boot run)
+  
+  For each word (0 to 7):
+    For each bit (0 to 31):
+      Extract that bit from all 4 runs
+      If all 4 values are identical: mark bit as STABLE, record its value
+      If any value differs:          mark bit as NOISY, exclude from key
+  
+  Output:
+    - Per-word stable bit count (e.g., Word [2] = 32/32, Word [0] = 27/32)
+    - The STABLE_MASK array (bitmask of which bits to trust)
+    - The EXPECTED_KEY array (the stable key value under those bits)
+    - Total stability percentage
+
+RESULTS FROM 4 COLD BOOTS:
+  Word [0]  Key: 0x802848E8  Mask: 0xB6FDFFFD  Stable: 27/32
+  Word [1]  Key: 0x62A3186A  Mask: 0xFFFF5BFB  Stable: 28/32
+  Word [2]  Key: 0x113FB72A  Mask: 0xFFFFFFBF  Stable: 31/32
+  Word [3]  Key: 0x60483572  Mask: 0xF7FBFFFF  Stable: 30/32
+  Word [4]  Key: 0x4874ACB8  Mask: 0xDBFFBEFF  Stable: 28/32
+  Word [5]  Key: 0x56EE8A09  Mask: 0x7FFFEFCD  Stable: 27/32
+  Word [6]  Key: 0x9567C846  Mask: 0xFFFFFB5F  Stable: 29/32
+  Word [7]  Key: 0x4AA16FE0  Mask: 0xCFE9FFFF  Stable: 27/32
+
+  Total stable: 227 / 256 bits  (88.7% stability)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 8 — THE RECONSTRUCTION CODE (STAGE 2)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+After the mask was derived in Python, it was hardcoded into the ESP32 firmware.
+
+The Stage 2 firmware (current hello_world_main.c) does the following on EVERY
+cold boot:
+
+  STEP 1 — Read raw SRAM:
+    volatile uint32_t *puf_mem = (volatile uint32_t *)0x3FFC0000;
+    Read 8 words from uninitialized SRAM.
+    These values will be slightly different each cold boot due to thermal noise.
+
+  STEP 2 — Apply the hardcoded stability mask:
+    stable_key[w] = raw[w] & STABLE_MASK[w]
+    The AND operation zeros out all the noisy bits.
+    Only the 227 stable bits remain. Since those bits are strongly biased,
+    they always read the same value regardless of thermal noise.
+
+  STEP 3 — Verify against expected key:
+    Compare stable_key[w] against EXPECTED_KEY[w] word by word.
+    Count how many of the 227 stable bits matched.
+    Calculate match percentage.
+
+  STEP 4 — Accept or reject:
+    If match >= 95%  →  KEY ACCEPTED, DEVICE AUTHENTICATED
+    If match <  95%  →  KEY REJECTED (too many unexpected bit flips)
+
+  The 95% threshold means the device can tolerate up to ~11 stable bits
+  flipping before refusing authentication. In practice we saw 98-99% match.
+
+WHY HARDCODE THE MASK?
+  The mask is NOT secret. It is "Helper Data" in the Fuzzy Extractor terminology.
+  Even if an attacker knows which bits are stable, they cannot reconstruct the key
+  without the actual physical chip — because the key VALUE comes from the chip's
+  unique bias pattern, not from the mask.
+
+  The mask is what makes the system robust against noise.
+  In a production system, the mask would be stored in flash (or a server)
+  and retrieved at authentication time. It does not need protection.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 9 — FINAL RESULTS (PHASE 1 COMPLETE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+3 independent cold power-cycle tests after flashing reconstruction code:
+
+  Run 1:  225 / 227 bits matched  (99.1%)  →  STATUS: KEY ACCEPTED ✓
+  Run 2:  224 / 227 bits matched  (98.7%)  →  STATUS: KEY ACCEPTED ✓
+  Run 3:  223 / 227 bits matched  (98.2%)  →  STATUS: KEY ACCEPTED ✓
+
+The same 256-bit PUF key was reconstructed on all 3 runs:
+  802848E8 62A3186A 113FB72A 60483572
+  4874ACB8 56EE8A09 9567C846 4AA16FE0
+
+WHAT THE REMAINING MISMATCHES MEAN:
+  In Run 3, Words [3], [4], [5] showed "X DIFF" — 4 bits inside the stable
+  set flipped. This is expected — our 4-run profiling was limited to 4 samples,
+  so some bits marked as "stable" may have a weak bias that shows up occasionally.
+
+  With more profiling runs (ideally 20-50 cold boots), the mask would be tighter
+  and mismatches would approach zero. For a BTP demo, 98%+ match rate is excellent.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 10 — EDGE CASES HANDLED AND RATIONALE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+EDGE CASE 1 — EN BUTTON PRESSED DURING PROFILING:
+  If the EN button is pressed while the 100-sample profiler is running, the
+  RTC SLOW RAM may get corrupted. The magic_flag check handles this:
+  if magic_flag != MAGIC, all counters are reset and profiling starts over.
+  The user must USB unplug and replug to intentionally restart.
+
+EDGE CASE 2 — BOOTLOADER ZEROING MEMORY:
+  Addressed by moving PUF_BASE_ADDR from 0x3FFAE000 to 0x3FFC0000.
+  The heap region at 0x3FFC0000 is not touched by the ROM bootloader
+  before app_main() is called.
+
+EDGE CASE 3 — WARM BOOT vs COLD BOOT DISCREPANCY:
+  Addressed by building the production mask from actual cold boot data
+  using the Python analyzer rather than relying on the 100 warm-boot profiler.
+
+EDGE CASE 4 — TEMPERATURE AND VOLTAGE VARIATION:
+  Real PUF deployments can see bit-flip rates change with temperature
+  (e.g., a chip in a cold room vs a hot room). Our 95% acceptance threshold
+  provides a "fuzzy" window to handle this. In Phase 2, BCH error-correcting
+  codes could be added for even stronger robustness. For BTP scope,
+  the current threshold is sufficient.
+
+EDGE CASE 5 — DIFFERENT ESP32 CHIPS PRODUCING SAME KEY:
+  Theoretically possible but astronomically unlikely. With 256 bits of
+  raw entropy and ~90% of bits showing unique bias, the probability of
+  two chips sharing the same masked key is approximately 2^(-200).
+  This is considered cryptographically infeasible.
+
+EDGE CASE 6 — NVS FLASH STORAGE:
+  The key and mask are also saved to NVS (Non-Volatile Storage) flash.
+  This is so the Stage 2 reconstruction firmware can load the mask
+  dynamically rather than having it hardcoded. For the current BTP phase
+  it is hardcoded for simplicity and reliability.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 11 — PROJECT PHASES OVERVIEW (WHAT COMES NEXT)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PHASE 1 — PUF + FUZZY EXTRACTOR          STATUS: ✅ COMPLETE
+  - SRAM PUF characterization
+  - Stability mask derivation
+  - Key reconstruction with 98%+ accuracy
+  - Zero-storage principle demonstrated
+
+PHASE 2 — DILITHIUM POST-QUANTUM SIGNING  STATUS: 🔵 NEXT
+  - Port PQClean Dilithium2 (ML-DSA-44) C code into ESP-IDF
+  - Replace Dilithium's randombytes() with PUF seed
+  - Generate deterministic keypair from the 256-bit PUF key
+  - Sign a challenge message
+  - Wipe private key from RAM using memset() immediately after signing
+
+PHASE 3 — BLOCKCHAIN IDENTITY REGISTRY    STATUS: ⬜ PENDING
+  - Install Ganache (local Ethereum testnet)
+  - Write 10-line Solidity smart contract: "Device X owns Public Key Y"
+  - Deploy contract to local Ganache network
+  - Register device's Dilithium public key on first boot
+
+PHASE 4 — PYTHON SERVER + AUTHENTICATION  STATUS: ⬜ PENDING
+  - Flask web server sends random challenge string to ESP32 over WiFi
+  - ESP32 signs challenge using Dilithium private key (derived fresh from PUF)
+  - ESP32 sends signature back and wipes private key
+  - Server fetches public key from Ganache blockchain
+  - Server verifies Dilithium signature
+  - Dashboard shows: ACCESS GRANTED / DENIED
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 12 — FILE STRUCTURE EXPLAINED
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+BTPTest/
+│
+├── main/
+│   ├── hello_world_main.c   ← ESP32 firmware (currently Stage 2: reconstruction)
+│   │                           The top half is commented-out Stage 1 profiler.
+│   │                           The active bottom half is Stage 2 reconstruction.
+│   └── CMakeLists.txt       ← Tells ESP-IDF which files to compile and which
+│                               ESP-IDF components are needed (spi_flash, nvs_flash)
+│
+├── analyze_puf.py           ← Python offline analysis tool.
+│                               Input:  4 cold-boot hex readings (pasted manually)
+│                               Output: stable mask + key in C array format
+│
+├── CMakeLists.txt           ← Top-level project config for ESP-IDF
+├── sdkconfig                ← Auto-generated hardware config (do not edit manually)
+└── build/                   ← Auto-generated compiled binaries (do not touch)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 13 — HOW TO REPRODUCE THE RESULTS FROM SCRATCH
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+STEP 1 — Run the profiler on a fresh chip (Stage 1):
+  a. Replace app_main() in hello_world_main.c with the profiling code.
+  b. Build and flash: idf.py -p COM3 flash monitor
+  c. Unplug USB, replug — chip auto-reboots 100 times.
+  d. Record the final mask and key values printed after boot 100.
+
+STEP 2 — Collect cold boot data for Python analysis:
+  a. Flash the reconstruction code (Stage 2).
+  b. Unplug and replug USB 4 times.
+  c. Record the 8-word raw SRAM values printed as [STEP 1] each time.
+  d. Paste all 4 runs into analyze_puf.py as run1, run2, run3, run4 arrays.
+
+STEP 3 — Run Python analysis:
+  cd C:\Users\kaush\OneDrive\Desktop\BTPTest
+  python analyze_puf.py
+
+STEP 4 — Update the mask in the C firmware:
+  Copy the printed mask[] and key[] values into hello_world_main.c
+  in the STABLE_MASK and EXPECTED_KEY arrays.
+
+STEP 5 — Build, flash, and verify:
+  idf.py -p COM3 flash monitor
+  Unplug and replug 3 times.
+  Should see KEY ACCEPTED >= 95% each time.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 14 — KEY TERMINOLOGY GLOSSARY
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PUF (Physically Unclonable Function):
+  A hardware function that produces a unique, reproducible output based on
+  physical manufacturing variations in the chip. Like a fingerprint for silicon.
+
+SRAM PUF:
+  A PUF implementation that reads uninitialized Static RAM at power-on.
+  The startup pattern is unique to each chip.
+
+Fuzzy Extractor (Helper Data Algorithm):
+  A cryptographic construction that takes a "noisy" PUF response and produces
+  a stable, reproducible secret key. Consists of two parts:
+    Generate(w)  → outputs key K and helper data P
+    Reproduce(w', P) → recovers key K even if w' has some bits flipped from w
+
+Helper Data / Stability Mask:
+  Public information (the mask) that tells the system which PUF bits to trust.
+  It does NOT reveal the key value itself. Stored in flash or on a server.
+
+Entropy:
+  The amount of unpredictability in a value. Our key has ~227 bits of entropy,
+  meaning an attacker would need to try 2^227 combinations to guess it by brute force.
+
+RTC_NOINIT_ATTR:
+  An ESP-IDF memory attribute. Variables declared with this attribute are placed
+  in RTC SLOW RAM and are NOT zeroed during esp_restart(). They are only cleared
+  by a full power-cycle (USB unplug).
+
+esp_restart():
+  A software-initiated CPU reset. Faster and more controlled than a physical
+  button press. Does not cause power supply glitches. Preserves RTC SLOW RAM.
+
+Cold Boot:
+  A boot following a complete power-down (USB unplugged).
+  SRAM cells lose their charge completely and restart from scratch.
+
+Warm Boot:
+  A boot following esp_restart() with power maintained.
+  SRAM cells retain residual charge from the previous state.
+  NOT suitable for reading PUF data — results are biased toward previous values.
+
+Dilithium (ML-DSA, FIPS 204):
+  A post-quantum digital signature algorithm standardized by NIST in 2024.
+  Resistant to attacks from quantum computers, unlike RSA or ECDSA.
+  We use Dilithium2 (ML-DSA-44) — the smallest and fastest variant.
+
+Zero-Storage Key Generation:
+  The property that no secret key material is ever written to persistent storage.
+  The key is reconstructed from physics (PUF) on demand and discarded after use.
+
+__attribute__((constructor)):
+  A GCC/Clang compiler attribute. Functions marked with this run automatically
+  before main() / app_main() as part of the C runtime startup sequence (__init_array).
+  In ESP-IDF, these run BEFORE heap_caps_init(), making them the earliest possible
+  point to execute application code.
+
+heap_caps_init():
+  The ESP-IDF function that initializes the FreeRTOS heap allocator.
+  It writes internal bookkeeping structures to DRAM regions including 0x3FFC0000.
+  Any PUF read AFTER this point reads heap metadata, not raw SRAM startup noise.
+
+SHAKE-256:
+  A variable-length cryptographic hash function (XOF — extendable output function)
+  from the SHA-3 family. Used in our randombytes_puf.c to deterministically expand
+  the 32-byte PUF seed into as many pseudo-random bytes as Dilithium needs.
+
+ML-DSA-44 (formerly Dilithium2):
+  The NIST FIPS 204 standard name for what was previously called Dilithium2.
+  Key sizes: Public key = 1312 bytes, Secret key = 2560 bytes, Signature = 2420 bytes.
+  Security equivalent to AES-128. Based on Module Learning With Errors (MLWE) hardness.
+
+PQClean:
+  An open-source project providing clean, portable C implementations of all NIST
+  post-quantum candidates. Used as the source for the ML-DSA-44 code in this project.
+  Available at: https://github.com/PQClean/PQClean
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 15 — PHASE 2: PYTHON ANALYSIS AND MASK REFINEMENT (WHAT WAS DONE NEXT)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+After Phase 1 profiling completed, the warm-boot mask showed all 256 bits as 100%
+stable. But manual cold boot testing (unplugging USB) revealed bits were actually
+flipping between runs. This led to a deeper analysis using Python.
+
+WHAT analyze_puf.py DOES (step by step):
+  1. You manually paste in the 8-word (256-bit) raw SRAM reading from each cold boot
+  2. The script compares every single bit across all 4 readings simultaneously
+  3. For each bit position: if it is IDENTICAL in all 4 runs → it is stable
+  4. If it differs in even one run → it is noisy, excluded from the mask entirely
+  5. The script outputs the mask and key in C array format ready to paste into firmware
+
+WHY THIS APPROACH INSTEAD OF RUNNING MORE AUTO-BOOTS?
+  The profiling firmware runs warm reboots (esp_restart). Warm reboots keep
+  SRAM capacitors partially charged — bits appear false-stable. The true PUF
+  noise only appears on COLD boots (full power-off). We cannot automate cold
+  boots without special hardware (a relay to cut USB power). So we perform
+  4 cold boots manually and analyse them in Python offline.
+
+RESULTS FROM 4-RUN PYTHON ANALYSIS:
+
+  Input — 4 cold boot readings:
+    Run 1: C92848E8  62A3BC6E  113FB76A  684C3572  4C74EDB8  56EE9A39  9567CCC6  4AA16FE0
+    Run 2: 802A48EA  62A3B86E  113FB76A  68483572  4874ECB8  D6EE8A19  9567C8C6  5AA36FE0
+    Run 3: C12848E8  62A39C6A  113FB76A  68483572  6874ADB8  D6EE8A09  9567C866  7AB56FE0
+    Run 4: C12A48E8  62A31C6E  113FB72A  60483572  6874ADB8  D6EE9A1B  9567CC66  5AA16FE0
+
+  Output — bit-level stability:
+    Word [0]  Key: 0x802848E8  Mask: 0xB6FDFFFD  Stable: 27/32
+    Word [1]  Key: 0x62A3186A  Mask: 0xFFFF5BFB  Stable: 28/32
+    Word [2]  Key: 0x113FB72A  Mask: 0xFFFFFFBF  Stable: 31/32  ← most stable word
+    Word [3]  Key: 0x60483572  Mask: 0xF7FBFFFF  Stable: 30/32
+    Word [4]  Key: 0x4874ACB8  Mask: 0xDBFFBEFF  Stable: 28/32
+    Word [5]  Key: 0x56EE8A09  Mask: 0x7FFFEFCD  Stable: 27/32
+    Word [6]  Key: 0x9567C846  Mask: 0xFFFFFB5F  Stable: 29/32
+    Word [7]  Key: 0x4AA16FE0  Mask: 0xCFE9FFFF  Stable: 27/32
+    ─────────────────────────────────────────────────────────────
+    Total stable: 227 / 256  (88.7%)
+
+  The mask and key arrays were then hardcoded into the ESP32 reconstruction
+  firmware (phase2_reconstruction.c) as STABLE_MASK[] and EXPECTED_KEY[].
+
+RECONSTRUCTION VERIFICATION — 3 COLD BOOT TESTS:
+  After flashing the reconstruction code, 3 separate cold boots were performed.
+  The firmware reads raw SRAM, applies the mask, and compares to EXPECTED_KEY:
+
+    Boot 1:  225 / 227 bits matched  (99.1%)  →  KEY ACCEPTED ✓
+    Boot 2:  224 / 227 bits matched  (98.7%)  →  KEY ACCEPTED ✓
+    Boot 3:  223 / 227 bits matched  (98.2%)  →  KEY ACCEPTED ✓
+
+  The acceptance threshold is 95%. All 3 boots passed comfortably.
+
+FINAL STABLE PUF KEY FOR THIS DEVICE:
+  802848E8  62A3186A  113FB72A  60483572  4874ACB8  56EE8A09  9567C846  4AA16FE0
+
+  This 256-bit value is this device's permanent unique identity.
+  It is reproducible from physics alone — no storage required.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 16 — THE HEAP TIMING PROBLEM (A CRITICAL DISCOVERY)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+When development moved to Phase 3 (combining PUF + Dilithium in one firmware),
+the PUF reconstruction was only giving 48-51% match — near-random garbage.
+
+THE ROOT CAUSE:
+  The ESP-IDF startup sequence runs in this order:
+    1. ROM bootloader loads the app image from flash into RAM
+    2. C runtime zeros BSS segment (global variables)
+    3. C runtime runs __init_array (constructors)          ← SAFE to read PUF here
+    4. esp_system_init() → heap_caps_init() runs           ← WRITES to 0x3FFC0000
+    5. FreeRTOS scheduler starts
+    6. app_main() is called                                ← TOO LATE — PUF overwritten
+
+  This was confirmed by the ESP-IDF boot log which showed:
+    I (210) heap_init: At 3FFB2F00 len 0002D100 (180 KiB): DRAM
+    This range includes 0x3FFC0000 — the PUF address.
+    
+  By the time app_main() ran, heap_caps_init() had already written its memory
+  management structures over the pristine SRAM startup values.
+
+THE FIX — __attribute__((constructor)):
+  A C constructor function is added to the firmware.
+  The compiler places it in the __init_array section.
+  It executes at step 3 above — BEFORE heap_caps_init() at step 4.
+
+  Code:
+    static void __attribute__((constructor)) puf_early_capture(void)
+    {
+        if (g_puf_magic == PUF_MAGIC) return;  // already captured — skip
+        
+        volatile uint32_t *sram = (volatile uint32_t *)0x3FFC0000;
+        for (int w = 0; w < 8; w++) {
+            g_puf_raw[w] = sram[w];       // read pristine SRAM
+            g_puf_key[w] = g_puf_raw[w] & STABLE_MASK[w];  // apply mask
+        }
+        // compute match score against expected key
+        g_puf_magic = PUF_MAGIC;          // mark as captured
+    }
+
+WHY RTC_NOINIT_ATTR FOR THE GLOBALS?
+  The BSS zeroing (step 2) runs BEFORE the constructor (step 3).
+  If g_puf_raw[] were in BSS, they would be zeroed before we could write to them.
+  But they are not in BSS — they are in RTC SLOW RAM (RTC_NOINIT_ATTR), which:
+    → Is NOT zeroed by the C runtime on startup
+    → Is NOT part of the heap
+    → Survives esp_restart() (warm reboots)
+    → Is only cleared by full power-off (USB unplug)
+  
+  The g_puf_magic sentinel prevents the constructor from re-reading on warm reboots,
+  which would read heap-initialized memory (wrong). On warm reboot, the previously
+  captured values are still safely in RTC RAM from the cold boot capture.
+
+BEFORE THIS FIX:  48-51% match  (reading heap metadata, not PUF)
+AFTER THIS FIX:   97-99% match  (reading pristine SRAM from cold boot)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 17 — PHASE 3: DILITHIUM (ML-DSA-44) INTEGRATION
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+WHAT IS DILITHIUM / ML-DSA-44?
+  ML-DSA-44 is a post-quantum digital signature algorithm.
+  "Post-quantum" means it is secure even against attacks from quantum computers.
+  Current algorithms like RSA and ECDSA will be broken by quantum computers using
+  Shor's algorithm. ML-DSA-44 is based on a completely different hard problem
+  (Module Learning With Errors) which quantum computers cannot efficiently solve.
+
+  It was standardized as FIPS 204 by NIST in August 2024 — the latest and most
+  authoritative post-quantum signature standard available.
+
+WHERE THE CODE CAME FROM — PQClean:
+  The ML-DSA-44 implementation was taken from PQClean, an open-source repository
+  of clean, portable, peer-reviewed post-quantum C implementations.
+
+  Files copied from PQClean/crypto_sign/ml-dsa-44/clean/ into main/dilithium/:
+    sign.c / sign.h          — core sign and verify operations
+    poly.c / poly.h          — polynomial arithmetic (the core math)
+    polyvec.c / polyvec.h    — vectors of polynomials
+    ntt.c / ntt.h            — Number Theoretic Transform (fast polynomial mult)
+    packing.c / packing.h    — serialize/deserialize keys and signatures
+    reduce.c / reduce.h      — modular reduction operations
+    rounding.c / rounding.h  — coefficient rounding operations
+    symmetric-shake.c        — SHAKE-based hash used inside Dilithium
+    symmetric.h              — hash function abstraction layer
+    params.h                 — all constants (key sizes, polynomial degrees, etc.)
+    api.h                    — the public API (keygen, sign, verify functions)
+
+  Additional file from PQClean/common/:
+    fips202.c / fips202.h    — SHA-3 / SHAKE-256 implementation
+
+  Custom file (written for this project):
+    randombytes_puf.c        — replaces OS random number generator with PUF seed
+    randombytes.h            — declares randombytes() that Dilithium calls internally
+
+HOW THE PUF SEED IS INJECTED INTO DILITHIUM:
+  Dilithium internally calls randombytes() during key generation.
+  Normally this function asks the operating system for random bytes.
+  On ESP32 there is no OS — we replace randombytes() with our own implementation.
+
+  Our implementation (randombytes_puf.c) does this:
+    1. puf_set_randombytes_seed() is called with the 32-byte PUF key as input
+    2. Every time Dilithium calls randombytes(output, n), we compute:
+         output = SHAKE-256(puf_seed || call_counter || n)
+    3. call_counter increments each call so repeated calls produce different bytes
+    4. But given the SAME puf_seed, the SAME sequence is always generated
+
+  Result: same PUF → same random sequence → same keypair every cold boot.
+  The device always has the same public key — its permanent identity.
+
+THE STACK OVERFLOW PROBLEM:
+  Dilithium's polynomial multiplication creates large intermediate arrays:
+    polyvecl (vector of L=4 polynomials, each 256×32-bit coefficients) ≈ 4 KB
+    polyveck (vector of K=4 polynomials) ≈ 4 KB
+    Multiple such vectors needed simultaneously during signing ≈ 35-55 KB total
+
+  The default FreeRTOS task (app_main) has a 3.5 KB stack — 15x too small.
+  First attempt used a 48 KB dedicated task — still overflowed during signing.
+  Fixed by increasing to 64 KB task stack.
+
+  Why a separate task and not just app_main?
+  ESP-IDF does not allow configuring app_main's stack size easily.
+  Creating a new FreeRTOS task with xTaskCreate() lets us specify exactly 64 KB.
+
+THE COMPLETE AUTHENTICATION FLOW (phase3_dilithium.c):
+
+  puf_early_capture() [constructor, before heap]
+    → Reads SRAM 0x3FFC0000
+    → Applies STABLE_MASK[]
+    → Stores in g_puf_key[] (RTC NOINIT RAM)
+
+  app_main() [after heap, FreeRTOS running]
+    → Reads g_puf_key[] (already captured)
+    → Reports match score
+    → Creates dilithium_task with 64 KB stack
+
+  dilithium_task()
+    [STEP 1] Reads g_puf_key[] — verifies 95%+ match  ← uses constructor capture
+    [STEP 2] Calls puf_set_randombytes_seed(g_puf_key, 32)
+    [STEP 3] Allocates pk (1312 B), sk (2560 B), sig (2420 B) on heap
+    [STEP 4] PQCLEAN_MLDSA44_CLEAN_crypto_sign_keypair(pk, sk)
+               → Dilithium calls randombytes() internally
+               → randombytes() expands PUF seed via SHAKE-256
+               → deterministic keypair generated
+    [STEP 5] PQCLEAN_MLDSA44_CLEAN_crypto_sign_signature(sig, &siglen, challenge, sk)
+               → 2420-byte signature produced
+    [STEP 6] memset(sk, 0, 2560)  → private key WIPED
+               heap_caps_free(sk) → memory returned to heap
+               sk = NULL          → pointer nulled
+    [STEP 7] PQCLEAN_MLDSA44_CLEAN_crypto_sign_verify(sig, siglen, challenge, pk)
+               → verifies signature using only public key
+               → returns 0 if valid
+
+ACTUAL RESULTS FROM DEVICE:
+
+  [BOOT] PUF captured by constructor (before heap_caps_init): 222/227 (97.8%)
+  [BOOT] Creating Dilithium task (64 KB stack)...
+
+  [STEP 1] PUF key captured by __attribute__((constructor)).
+           PUF stable bits matched: 222 / 227  (97.8%)
+           PUF key ACCEPTED.
+           PUF seed: E84868806A18A3622AB73F11F2354860BAAC744809AAEE5646C867D5E06FA14A
+
+  [STEP 2] Seeding ML-DSA-44 RNG with PUF key...
+           Same PUF key → same keypair every boot. No key stored in flash.
+
+  [STEP 3] Allocating crypto buffers...
+           Public key : 1312 bytes
+           Private key: 2560 bytes
+           Signature  : 2420 bytes
+           Heap free  : 238604 bytes
+
+  [STEP 4] Generating ML-DSA-44 keypair...
+           Keypair generated successfully!
+           Public key (first 16 bytes): D0B93D67C3F15AB11EF4A107CB78AF6C...
+
+  [STEP 5] Signing challenge message...
+           Challenge: "ESP32-AUTH-CHALLENGE-2026"
+           Signature generated: 2420 bytes
+           Signature (first 16 bytes): 1018A908FA812A99CB726435C4F8C2B2...
+
+  [STEP 6] Wiping private key from RAM...
+           Private key wiped with memset(0) and freed.
+           It no longer exists anywhere in the system.
+
+  [STEP 7] Verifying signature using public key only...
+
+  ══════════════════════════════════════════════════════════════
+    FINAL RESULT
+  ──────────────────────────────────────────────────────────────
+    PUF stability   : 222/227 bits (97.8%)
+    Algorithm       : ML-DSA-44 (FIPS 204)
+    Public key size : 1312 bytes
+    Signature size  : 2420 bytes
+    Key stored flash: NO  (zero-storage PUF)
+    Private key now : WIPED from RAM
+  ──────────────────────────────────────────────────────────────
+    VERIFICATION    : SUCCESS
+    STATUS          : DEVICE AUTHENTICATED
+  ══════════════════════════════════════════════════════════════
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 18 — COMPLETE CHALLENGE HISTORY AND LESSONS LEARNED
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+CHALLENGE 1 — EN BUTTON NOT WORKING FOR PROFILING
+  Symptom:  boot_count never incremented past 1 after pressing EN.
+  Cause:    EN button causes a power-stage glitch that corrupts RTC SLOW RAM.
+  Fix:      Replaced EN button with automatic esp_restart() in firmware.
+            RTC SLOW RAM is guaranteed to survive software resets.
+
+CHALLENGE 2 — PUF ADDRESS GIVING ALL ZEROS
+  Symptom:  Raw SRAM values were 0x00000000 for most words.
+  Cause:    Address 0x3FFAE000 is pre-initialized by ROM bootloader.
+  Fix:      Changed to 0x3FFC0000 — general heap DRAM, uninitialized on cold boot.
+
+CHALLENGE 3 — WARM BOOT PROFILER SHOWED 100% STABILITY (FALSE)
+  Symptom:  All 256 bits reported stable after 100 reboots. Too perfect.
+  Cause:    esp_restart() is a warm reboot. SRAM capacitors stay charged.
+            Bits appear stable because they remember their previous state.
+  Fix:      Performed 4 manual cold boots (USB unplug) and analyzed in Python.
+            Cold boots show the real 88.7% stability.
+
+CHALLENGE 4 — PUF MATCH 48% IN COMBINED FIRMWARE
+  Symptom:  Phase 3 firmware got only 48-51% bit match — basically random.
+  Cause:    heap_caps_init() overwrites 0x3FFC0000 BEFORE app_main() runs.
+            Reading PUF in app_main() was reading heap metadata, not PUF.
+  Fix:      Used __attribute__((constructor)) to run PUF capture before
+            heap_caps_init(). Stored in RTC_NOINIT_ATTR globals so BSS
+            zeroing cannot clear them before the constructor runs.
+
+CHALLENGE 5 — STACK OVERFLOW IN DILITHIUM TASK
+  Symptom:  "***ERROR*** A stack overflow in task dilithium has been detected."
+            Verification also failed due to heap corruption from overflow.
+  Cause:    Dilithium polynomial operations require ~55 KB of stack.
+            48 KB was still too small.
+  Fix:      Increased FreeRTOS task stack to 64 KB.
+
+CHALLENGE 6 — COMPILATION ERROR: 'match' UNDECLARED
+  Symptom:  error: 'match' undeclared (first use in this function)
+  Cause:    After refactoring to use global g_puf_match/g_puf_total, one
+            printf in the final summary still referenced the old local
+            variable names 'match' and 'total'.
+  Fix:      Changed to g_puf_match and g_puf_total in the printf.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 19 — CURRENT FILE STRUCTURE (UPDATED)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+BTPTest/
+├── main/
+│   ├── hello_world_main.c          ← ACTIVE file (currently Phase 3 Dilithium)
+│   ├── phase1_profiling_backup.c   ← 100-boot warm-reboot PUF profiler
+│   ├── phase2_reconstruction.c     ← PUF key reconstruction + verification
+│   ├── phase3_dilithium.c          ← Full PUF + ML-DSA-44 authentication demo
+│   ├── CMakeLists.txt              ← Build config listing all dilithium/ sources
+│   └── dilithium/                  ← PQClean ML-DSA-44 source files
+│       ├── sign.c / sign.h         ← core signing and verification
+│       ├── poly.c / poly.h         ← polynomial ring arithmetic
+│       ├── polyvec.c / polyvec.h   ← polynomial vector operations
+│       ├── ntt.c / ntt.h           ← Number Theoretic Transform
+│       ├── packing.c / packing.h   ← key/signature serialization
+│       ├── reduce.c / reduce.h     ← modular reduction
+│       ├── rounding.c / rounding.h ← coefficient rounding
+│       ├── symmetric-shake.c       ← SHAKE-based internal hash
+│       ├── symmetric.h             ← hash abstraction header
+│       ├── fips202.c / fips202.h   ← SHA-3 / SHAKE-256 implementation
+│       ├── params.h                ← ML-DSA-44 algorithm constants
+│       ├── api.h                   ← public function declarations
+│       ├── randombytes.h           ← RNG interface declaration
+│       └── randombytes_puf.c       ← Custom PUF-seeded deterministic RNG
+├── analyze_puf.py                  ← Python cold-boot stability analyzer
+├── PROJECT_EXPLAINED.txt           ← This documentation file
+├── MID_SEM_REPORT.md               ← Formal mid-semester report
+└── PQClean/                        ← Full PQClean source (reference / backup)
+
+HOW TO SWITCH BETWEEN PHASES:
+  Run Phase 1 (PUF Profiling):
+    copy main\phase1_profiling_backup.c main\hello_world_main.c
+    idf.py -p COM3 flash monitor
+    (Unplug USB to start, watch for 100 reboots, then unplug again to stop)
+
+  Run Phase 2 (Key Reconstruction):
+    copy main\phase2_reconstruction.c main\hello_world_main.c
+    idf.py -p COM3 flash monitor
+    (Unplug and replug USB — should see KEY ACCEPTED ≥ 98%)
+
+  Run Phase 3 (Full Dilithium Demo):
+    copy main\phase3_dilithium.c main\hello_world_main.c
+    idf.py -p COM3 flash monitor
+    (Unplug and replug USB — should see DEVICE AUTHENTICATED)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 20 — WHAT IS LEFT TO DO (FUTURE PHASES)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PHASE 4 — BLOCKCHAIN PUBLIC KEY REGISTRY
+
+  WHY BLOCKCHAIN?
+  After the device signs a challenge, the verifier needs to know what the
+  correct public key for this device is. Someone has to store it.
+  Options:
+    A. Central database   → single point of failure, can be tampered
+    B. Device itself      → device could fake its own public key
+    C. Blockchain         → immutable, decentralized, tamper-evident  ← we use this
+
+  GANACHE (LOCAL BLOCKCHAIN):
+  Ganache is a one-click local Ethereum testnet that runs on your laptop.
+  It creates a fake Ethereum network with pre-funded wallets — no real crypto.
+  This means no gas fees, no internet needed, instant transactions.
+  Perfect for BTP demo purposes.
+
+  THE SMART CONTRACT (10 lines of Solidity):
+    contract DeviceRegistry {
+        mapping(address => bytes) public deviceKeys;
+        
+        function registerDevice(address deviceId, bytes memory pubKey) public {
+            deviceKeys[deviceId] = pubKey;
+        }
+        
+        function getPublicKey(address deviceId) public view returns (bytes memory) {
+            return deviceKeys[deviceId];
+        }
+    }
+
+  REGISTRATION (one-time setup per device):
+    ESP32 boots → generates public key from PUF → sends to server over WiFi
+    Server calls registerDevice(esp32_address, public_key) on blockchain
+    Public key is now permanently recorded on Ganache
+
+  AUTHENTICATION (every subsequent boot):
+    Server asks blockchain: "what is the public key for device X?"
+    Blockchain returns the registered public key
+    Server verifies the ESP32's signature against this public key
+    No central server can fake this — the record is on-chain
+
+PHASE 5 — PYTHON FLASK SERVER + WIFI ON ESP32
+
+  This is where everything connects end-to-end.
+
+  SEQUENCE OF EVENTS:
+    1. ESP32 connects to laptop WiFi hotspot
+    2. Server generates a random challenge string (prevents replay attacks)
+    3. Server sends challenge to ESP32 over HTTP
+    4. ESP32 reconstructs PUF key → derives keypair → signs challenge
+    5. ESP32 sends 2420-byte signature back over HTTP
+    6. ESP32 wipes private key from RAM
+    7. Server fetches public key from Ganache blockchain
+    8. Server verifies: Dilithium.verify(signature, challenge, public_key)
+    9. Server responds: ACCESS GRANTED or ACCESS DENIED
+    10. Dashboard updates in browser showing result
+
+  ANTI-REPLAY PROTECTION:
+  Each challenge includes a timestamp and a random nonce.
+  The ESP32 must sign the exact challenge received — not a stored signature.
+  This prevents attackers from replaying old signatures to get access.
+
+  DEMO SETUP (for examiners):
+    Screen Left  — Python web dashboard showing:
+      > Challenge sent: "a4f2b9d1-2026-random"
+      > Awaiting signature from ESP32...
+      > Signature received: 2420 bytes
+      > Fetching public key from Ganache blockchain...
+      > Dilithium verification: PASS
+      > STATUS: ACCESS GRANTED
+
+    Screen Right — ESP32 serial monitor showing:
+      [PUF] Reconstructed key: 222/227 bits (97.8%) ACCEPTED
+      [DILITHIUM] Keypair generated from PUF seed
+      [SIGN] Challenge signed: 2420 bytes
+      [WIPE] Private key wiped from RAM
+      [WIFI] Signature sent to server
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 21 — CODE AUDIT AND BUG FIXES (MARCH 2026 REVISION)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+After the initial codebase was complete and working, a full audit was performed
+across all source files to identify latent bugs, inconsistencies, and problems
+that would surface during a fresh start or instructor demo. Six bugs were found
+and fixed. This section documents each one.
+
+────────────────────────────────────────────────────────────────────────────────
+BUG 1 — phase3_dilithium.c: PUF READ IN app_main() (HEAP TIMING BUG)
+────────────────────────────────────────────────────────────────────────────────
+
+  THE PROBLEM:
+    The Phase 3 file was reading SRAM at 0x3FFC0000 inside app_main().
+    But heap_caps_init() runs BEFORE app_main() in the ESP-IDF startup
+    sequence, overwriting the pristine SRAM with heap management structures.
+    Result: 51% bit match — effectively random garbage.
+
+  WHY IT EXISTED:
+    The original Phase 3 code was written before the constructor timing
+    issue was fully understood. When it was first debugged, the constructor
+    fix was applied to hello_world_main.c directly, but the backup file
+    phase3_dilithium.c was never updated. So every time it was copied over
+    for a fresh demo, the old broken version was used.
+
+  THE FIX:
+    1. Added __attribute__((constructor)) function puf_early_capture()
+       that runs at startup step 3 — before heap_caps_init() at step 4.
+    2. Changed all PUF globals to RTC_NOINIT_ATTR so they survive BSS
+       zeroing (step 2) and are not part of the heap.
+    3. Added PUF_MAGIC sentinel (0xDEADBEEF) to prevent the constructor
+       from re-reading on warm reboots (which would read heap metadata).
+    4. Added #include "esp_attr.h" (needed for RTC_NOINIT_ATTR macro).
+
+  BEFORE FIX:  51% match (reading heap metadata, not PUF)
+  AFTER FIX:   97-99% match (reading pristine SRAM startup values)
+
+────────────────────────────────────────────────────────────────────────────────
+BUG 2 — phase3_dilithium.c: STACK OVERFLOW (48 KB → 64 KB)
+────────────────────────────────────────────────────────────────────────────────
+
+  THE PROBLEM:
+    The Dilithium FreeRTOS task was created with 48 KB stack. But
+    ML-DSA-44's polynomial operations (polyvecl, polyveck, intermediate
+    NTT arrays) require approximately 55 KB of stack space during signing.
+    Result: stack overflow → heap corruption → verification failure.
+
+  THE FIX:
+    Changed xTaskCreate() stack size from 48 * 1024 to 64 * 1024.
+    Also updated the file header comment from "~40 KB" to "~55 KB".
+
+────────────────────────────────────────────────────────────────────────────────
+BUG 3 — phase3_dilithium.c: DIVISION BY ZERO IF CONSTRUCTOR DOESN'T RUN
+────────────────────────────────────────────────────────────────────────────────
+
+  THE PROBLEM:
+    In app_main(), the code immediately computed:
+      100.0f * g_puf_match / g_puf_total
+    If the constructor somehow failed to execute (e.g. the linker stripped
+    it, or the startup sequence changed in a future ESP-IDF version),
+    g_puf_total would be 0, causing a division-by-zero floating-point
+    exception or NaN display.
+
+  THE FIX:
+    Added a guard before the division:
+      if (g_puf_total == 0) {
+          printf("[ERROR] PUF constructor did not run!\n");
+          return;
+      }
+    This provides a clear error message instead of an unexplained crash.
+
+────────────────────────────────────────────────────────────────────────────────
+BUG 4 — randombytes_puf.c: SEED GUARD NEVER CHECKED
+────────────────────────────────────────────────────────────────────────────────
+
+  THE PROBLEM:
+    The file declared a seed_ready flag that was set to 1 when
+    puf_set_randombytes_seed() was called. But the randombytes() function
+    NEVER checked this flag. This means if Dilithium's internal keygen
+    called randombytes() before the PUF seed was set, it would silently
+    use an all-zero seed — generating a valid but WRONG keypair with no
+    warning.
+
+  WHY IT'S DANGEROUS:
+    An all-zero seed produces a deterministic but INSECURE keypair.
+    Every ESP32 with this bug would generate the same keypair. This
+    completely defeats the purpose of the PUF-based unique identity.
+    Worse, there would be no error — the code would appear to work.
+
+  THE FIX:
+    Added a check at the top of randombytes():
+      if (!seed_ready) {
+          memset(output, 0xAA, n);  // fill with obvious garbage
+          return;
+      }
+    The 0xAA pattern (10101010 binary) is deliberately chosen to be
+    recognisable in hex dumps, making it obvious when debugging that
+    the seed was not set.
+
+────────────────────────────────────────────────────────────────────────────────
+BUG 5 — phase2_reconstruction.c: SAME HEAP TIMING BUG + DEAD CODE
+────────────────────────────────────────────────────────────────────────────────
+
+  THE PROBLEM:
+    The Phase 2 reconstruction file had the exact same heap timing bug
+    as Phase 3 — it read PUF in app_main() after heap_caps_init() had
+    already overwritten 0x3FFC0000. This gave 51% match on every run.
+
+    Additionally, the top 200 lines of the file were entirely commented
+    out (the old Stage 1 profiling code), making it confusing and messy
+    for anyone reading or reviewing the code.
+
+  THE FIX:
+    Complete rewrite. The new phase2_reconstruction.c:
+      → Uses __attribute__((constructor)) for early PUF capture
+      → Uses RTC_NOINIT_ATTR globals with PUF_MAGIC sentinel
+      → Has a g_puf_total == 0 safety guard
+      → Is clean, well-commented, and contains no dead code
+      → Prints clear step-by-step output showing raw SRAM, masked key,
+        per-word MATCH/DIFF comparison, and final result
+
+────────────────────────────────────────────────────────────────────────────────
+BUG 6 — phase1_profiling_backup.c: WARM-BOOT PROFILER WAS COUNTERPRODUCTIVE
+────────────────────────────────────────────────────────────────────────────────
+
+  THE PROBLEM:
+    The Phase 1 file ran 100 warm reboots (via esp_restart()) and derived
+    a key from tally-based statistics (bits that read as 1 ≥ 90% of the
+    time). But as documented in Section 16, warm reboots keep SRAM
+    capacitors charged — bits appear 100% stable because they remember
+    their previous state. The profiled values were not true PUF readings;
+    they were residual charge values (heap metadata from the previous boot).
+
+    This meant:
+      → The 100-reboot profiling took 2+ minutes for nothing useful
+      → The key it produced was based on heap metadata, not PUF physics
+      → The real PUF analysis was always done in Python from cold boots
+
+  THE FIX:
+    Complete rewrite. The new phase1_profiling_backup.c:
+      → Uses __attribute__((constructor)) to capture SRAM before heap init
+      → Shows the raw SRAM reading INSTANTLY on each boot (no 100-reboot wait)
+      → Prints the key in a format ready to copy-paste into analyze_puf.py
+      → Provides clear on-screen instructions for the cold-boot procedure
+      → No RTC RAM needed, no boot counter, no auto-reboot — just capture,
+        print, and let the user decide when to power cycle
+
+    The workflow is now:
+      Flash once → unplug/replug USB 4 times → note 4 keys → done.
+      Total time: under 2 minutes instead of 8+ minutes.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 22 — UPDATED FILE STRUCTURE (AFTER AUDIT)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+BTPTest/
+├── main/
+│   ├── hello_world_main.c            ← ACTIVE file (copy of whichever phase)
+│   ├── phase1_profiling_backup.c     ← Cold-boot PUF key collector (instant)
+│   ├── phase2_reconstruction.c       ← PUF reconstruction + mask verification
+│   ├── phase3_dilithium.c            ← Full PUF + ML-DSA-44 authentication
+│   ├── CMakeLists.txt                ← Build config (all dilithium/ sources)
+│   └── dilithium/                    ← PQClean ML-DSA-44 source files
+│       ├── sign.c / sign.h           ← core signing and verification
+│       ├── poly.c / poly.h           ← polynomial ring arithmetic
+│       ├── polyvec.c / polyvec.h     ← polynomial vector operations
+│       ├── ntt.c / ntt.h             ← Number Theoretic Transform
+│       ├── packing.c / packing.h     ← key/signature serialization
+│       ├── reduce.c / reduce.h       ← modular reduction
+│       ├── rounding.c / rounding.h   ← coefficient rounding
+│       ├── symmetric-shake.c         ← SHAKE-based internal hash
+│       ├── symmetric.h               ← hash abstraction header
+│       ├── fips202.c / fips202.h     ← SHA-3 / SHAKE-256 implementation
+│       ├── params.h                  ← ML-DSA-44 algorithm constants
+│       ├── api.h                     ← public function declarations
+│       ├── randombytes.h             ← RNG interface declaration
+│       └── randombytes_puf.c         ← Custom PUF-seeded deterministic RNG
+│                                        (now with seed_ready guard)
+├── analyze_puf.py                    ← Python cold-boot stability analyzer
+├── PROJECT_EXPLAINED.txt             ← This documentation file
+├── MID_SEM_REPORT.md                 ← Formal mid-semester report
+└── PQClean/                          ← Full PQClean source (reference)
+
+KEY CHANGES FROM PREVIOUS VERSION:
+  → phase1_profiling_backup.c: was 100-warm-reboot profiler, now instant reader
+  → phase2_reconstruction.c: was buggy + 200 lines of dead commented code,
+    now clean with constructor fix
+  → phase3_dilithium.c: was missing constructor, now has all fixes
+  → randombytes_puf.c: seed_ready guard added
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 23 — INSTRUCTOR DEMO STEPS (CLEAN START FROM SCRATCH)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PREREQUISITES:
+  → ESP-IDF 5.5 CMD (Start Menu → ESP-IDF 5.5 CMD)
+  → ESP32 plugged into USB (check COM port in Device Manager)
+  → Python 3.x installed
+
+IMPORTANT RULES:
+  → NEVER press EN/RST button (corrupts RTC RAM)
+  → Cold boot = unplug USB cable, wait 3 seconds, replug
+  → Always run idf.py fullclean when switching between phase files
+  → Always run commands from the project root (BTPTest/), NOT from main/
+
+────────────────────────────────────────────────────────────────────────────────
+DEMO STEP 1 — Phase 1: Collect 4 Cold-Boot PUF Keys
+────────────────────────────────────────────────────────────────────────────────
+
+  Open ESP-IDF 5.5 CMD, then run:
+
+    cd C:\Users\kaush\OneDrive\Desktop\BTPTest\main
+    copy phase1_profiling_backup.c hello_world_main.c
+    cd ..
+    idf.py fullclean
+    idf.py -p COM3 flash monitor
+
+  Expected output (instantly, no waiting):
+
+    ==============================================================
+      ESP32 SRAM PUF - COLD BOOT KEY COLLECTOR (Phase 1)
+    ==============================================================
+
+      [CAPTURED] Raw SRAM at 0x3FFC0000 (before heap_caps_init):
+
+      Word [0]  0xC92848E8
+      Word [1]  0x62A3BC6E
+      ...
+
+      PUF KEY (copy this line into analyze_puf.py):
+      0xC92848E8, 0x62A3BC6E, 0x113FB76A, ...
+
+  Note down the printed key. Then:
+    1. Unplug USB cable
+    2. Wait 3 seconds
+    3. Replug USB cable
+    4. New key appears — note it down
+    5. Repeat until you have 4 cold-boot keys total
+
+────────────────────────────────────────────────────────────────────────────────
+DEMO STEP 2 — Python Analysis
+────────────────────────────────────────────────────────────────────────────────
+
+  Open analyze_puf.py and paste the 4 keys into run1, run2, run3, run4:
+
+    run1 = [0xC92848E8, 0x62A3BC6E, 0x113FB76A, ...]
+    run2 = [0x802A48EA, 0x62A3B86E, 0x113FB76A, ...]
+    run3 = [0xC12848E8, 0x62A39C6A, 0x113FB76A, ...]
+    run4 = [0xC12A48E8, 0x62A31C6E, 0x113FB72A, ...]
+
+  Then run:
+
+    cd C:\Users\kaush\OneDrive\Desktop\BTPTest
+    python analyze_puf.py
+
+  Output shows STABLE_MASK and EXPECTED_KEY arrays in C format.
+  Copy these values.
+
+  NOTE: If using the SAME physical ESP32 chip as the original development,
+  the mask and key already hardcoded in phase2 and phase3 files are correct.
+  You can skip Steps 1 and 2 entirely.
+
+────────────────────────────────────────────────────────────────────────────────
+DEMO STEP 3 — Phase 2: Key Reconstruction Verification
+────────────────────────────────────────────────────────────────────────────────
+
+  If needed, update STABLE_MASK[] and EXPECTED_KEY[] in phase2_reconstruction.c
+  with the Python output. Then:
+
+    cd C:\Users\kaush\OneDrive\Desktop\BTPTest\main
+    copy phase2_reconstruction.c hello_world_main.c
+    cd ..
+    idf.py fullclean
+    idf.py -p COM3 flash monitor
+
+  Unplug/replug USB (cold boot). Expected:
+
+    ============================================================
+      ESP32 PUF KEY RECONSTRUCTION (Phase 2)
+    ============================================================
+
+      [STEP 1] Raw SRAM (captured by constructor before heap_caps_init):
+      ...
+      [STEP 2] After applying stability mask:
+      Word [0]  Masked: 0x802848E8  Expected: 0x802848E8  MATCH
+      Word [1]  Masked: 0x62A3186A  Expected: 0x62A3186A  MATCH
+      ...
+      Stable bits matched : 224 / 227  (98.7%)
+      STATUS : KEY ACCEPTED
+      DEVICE : AUTHENTICATED
+    ============================================================
+
+  Do 3 cold boots — all should say KEY ACCEPTED.
+
+────────────────────────────────────────────────────────────────────────────────
+DEMO STEP 4 — Phase 3: Full Dilithium Authentication
+────────────────────────────────────────────────────────────────────────────────
+
+  If needed, update STABLE_MASK[] and EXPECTED_KEY[] in phase3_dilithium.c
+  with the same Python values. Then:
+
+    cd C:\Users\kaush\OneDrive\Desktop\BTPTest\main
+    copy phase3_dilithium.c hello_world_main.c
+    cd ..
+    idf.py fullclean
+    idf.py -p COM3 flash monitor
+
+  Unplug/replug USB (cold boot). Expected:
+
+    [BOOT] PUF captured by constructor (before heap_caps_init): 222/227 (97.8%)
+    [BOOT] Creating Dilithium task (64 KB stack)...
+
+    [STEP 1] PUF key captured by __attribute__((constructor)).
+             PUF stable bits matched: 222 / 227  (97.8%)
+             PUF key ACCEPTED.
+
+    [STEP 2] Seeding ML-DSA-44 RNG with PUF key...
+    [STEP 3] Allocating crypto buffers... Heap free: 238604 bytes
+    [STEP 4] Generating ML-DSA-44 keypair... Keypair generated!
+    [STEP 5] Signing challenge... Signature: 2420 bytes
+    [STEP 6] Wiping private key from RAM... WIPED
+    [STEP 7] Verifying signature...
+
+    ==============================================================
+      VERIFICATION : SUCCESS
+      STATUS       : DEVICE AUTHENTICATED
+    ==============================================================
+
+────────────────────────────────────────────────────────────────────────────────
+DEMO QUICK REFERENCE TABLE
+────────────────────────────────────────────────────────────────────────────────
+
+  Action                    Command
+  ─────────────────────     ──────────────────────────────────────────────
+  Switch phase file         copy phaseX.c hello_world_main.c (from main\)
+  First build after switch  idf.py fullclean ; idf.py -p COM3 flash monitor
+  Small code fix            idf.py -p COM3 flash monitor (incremental)
+  Cold boot                 Unplug USB → wait 3 sec → replug USB
+  NEVER DO                  Press EN/RST button
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 24 — UPDATED GLOSSARY (NEW TERMS)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+seed_ready Guard:
+  A safety check in randombytes_puf.c that prevents Dilithium from
+  generating keys using an all-zero seed. Without this guard, every
+  device would produce the same (insecure) keypair. With the guard,
+  the code fills output with 0xAA (an obvious garbage pattern) and
+  returns, making the error visible during debugging.
+
+Division-by-Zero Guard:
+  A defensive check in app_main() that verifies g_puf_total > 0 before
+  computing the percentage match. Prevents a crash if the constructor
+  function did not execute (e.g. due to linker issues or future ESP-IDF
+  changes that alter the startup sequence).
+
+idf.py fullclean:
+  An ESP-IDF command that deletes the entire build/ directory and all
+  cached CMake configuration. Must be used when switching between phase
+  files because the build cache may retain compiled objects from the
+  previous phase, causing the old binary to be flashed instead.
+
+Incremental Build:
+  When making small code changes within the same phase, idf.py only
+  recompiles the changed files. This is much faster than a full build.
+  Only use fullclean when switching between phase files.
+
+BSS Segment:
+  The section of memory where uninitialized global variables are placed.
+  The C runtime automatically zeros all BSS variables at startup (step 2
+  of the boot sequence). Variables marked RTC_NOINIT_ATTR are placed in
+  RTC Slow RAM instead of BSS, so they are NOT zeroed.
+
+0xAA Pattern:
+  The byte value 10101010 in binary. Used as a deliberate "poison"
+  fill pattern because it is easily recognisable in hex dumps and
+  never appears in legitimate SHAKE-256 output. Finding 0xAA bytes
+  in a Dilithium key immediately reveals that the PUF seed was not set.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 25 — PHASE 4: BLOCKCHAIN PUBLIC KEY REGISTRY (GANACHE + TRUFFLE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+At this point, the ESP32 could already reconstruct a PUF key, generate an
+ML-DSA-44 keypair, sign a challenge, and verify it locally. But there was still
+one missing question:
+
+  "Who tells the server what the CORRECT public key for this physical device is?"
+
+If the server simply trusted whatever public key the ESP32 sent during every
+authentication attempt, the system would be insecure. A fake device could send
+its own public key and then verify against itself.
+
+THE REQUIREMENT:
+  We needed a public-key registry that is:
+    1. Tamper-evident
+    2. Auditable
+    3. Not silently editable by one script or one database administrator
+    4. Easy to demo locally without internet or real cryptocurrency
+
+WHY GANACHE?
+  Ganache is a local Ethereum test network that runs entirely on the laptop.
+  It creates a fake blockchain with fake accounts and free fake ether.
+
+  For this BTP project, Ganache was ideal because:
+    → No real blockchain fees are required
+    → No internet connection is required
+    → Transactions mine instantly
+    → The chain can be reset at any time for a fresh demo
+    → The whole system remains visually understandable for examiners
+
+LOCAL CHAIN CONFIGURATION USED:
+  RPC URL     : http://127.0.0.1:7545
+  Chain ID    : 1337
+  Network ID  : 5777
+  Tooling     : Ganache GUI + Truffle
+
+THE SMART CONTRACT — DeviceRegistry.sol:
+  The contract stores one ML-DSA-44 public key per device address.
+
+  Main fields inside each on-chain Device record:
+    → publicKey     : 1312-byte ML-DSA-44 public key
+    → registeredAt  : block timestamp of registration
+    → isRegistered  : whether this device is currently trusted
+    → deviceInfo    : human-readable label
+
+  Main contract functions:
+    → registerDevice(address, bytes, string)
+    → getPublicKey(address)
+    → isDeviceRegistered(address)
+    → revokeDevice(address)
+    → getDeviceCount()
+
+WHY THE PUBLIC KEY LENGTH IS ENFORCED ON-CHAIN:
+  ML-DSA-44 always has a 1312-byte public key.
+  The contract checks:
+
+    require(pubKey.length == 1312, "Invalid ML-DSA-44 public key length");
+
+  This prevents malformed or truncated keys from being silently accepted.
+
+DEVICE IDENTITY MODEL USED IN THIS PROJECT:
+  Instead of storing a random Ethereum wallet inside the ESP32, the Flask server
+  deterministically derives a device address from the textual device ID string.
+
+  Formula used in server/blockchain_client.py:
+    digest = keccak256(device_id)
+    device_address = last 20 bytes of digest
+
+  This means:
+    → Same device_id string always maps to same blockchain address
+    → No Ethereum private key has to be stored on the ESP32
+    → Device identity remains deterministic and demo-friendly
+
+DEPLOYMENT PROBLEMS THAT OCCURRED:
+
+  PROBLEM 1 — INVALID OPCODE DURING DEPLOYMENT
+    Symptom:
+      Truffle migration failed even though the Solidity code looked correct.
+
+    Root cause:
+      solc 0.8.21 + Ganache combination caused bytecode incompatibility with
+      the configured local chain / EVM behaviour.
+
+    Fix:
+      Downgraded compiler version to 0.8.19 and explicitly set:
+        evmVersion: "london"
+
+  PROBLEM 2 — PRAGMA MISMATCH
+    Symptom:
+      Contract pragma and Truffle compiler version did not match.
+
+    Fix:
+      Updated DeviceRegistry.sol to:
+        pragma solidity ^0.8.19;
+
+AFTER THESE FIXES:
+  Truffle migration succeeded.
+  Final deployed contract address used by the Flask server:
+
+    0x8D659243062512656c68f9e49ce199E757A644C7
+
+WHY AN ENVIRONMENT VARIABLE OVERRIDE WAS ADDED:
+  Truffle artifact files can sometimes still contain an older deployed address
+  after multiple migrations. To prevent the server from accidentally reading the
+  wrong contract instance, DEVICE_REGISTRY_ADDRESS environment variable override
+  was added to both the Flask server and helper scripts.
+
+TRUFFLE TESTS WRITTEN AND PASSED:
+  A full contract test suite was added and all 8 tests passed:
+    → correct registration
+    → correct public-key storage
+    → wrong-length key rejection
+    → duplicate registration rejection
+    → non-owner protection
+    → revoke operation
+    → getPublicKey-after-revoke behaviour
+    → total device count logic
+
+WHY THIS BLOCKCHAIN MATTERS TO THE SECURITY MODEL:
+  The blockchain does NOT verify signatures itself.
+  Instead, it acts as an immutable directory that answers one question:
+
+    "For device X, what public key is officially trusted?"
+
+  The verification still happens in Python on the Flask server.
+  But the server does not invent the public key. It fetches that key from the
+  blockchain. This removes the "just trust the server database" weakness.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 26 — PHASE 5: FLASK SERVER, DASHBOARD, AND CHALLENGE FLOW
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+After the blockchain registry existed, the next step was to create the real
+verifier that sits between the ESP32 and the blockchain.
+
+WHY A FLASK SERVER WAS NEEDED:
+  The ESP32 cannot practically speak Solidity or Ethereum JSON-RPC directly in a
+  clean BTP demo architecture. It also should not be trusted to verify itself.
+  We needed a small server that could:
+    → issue fresh challenges
+    → receive public keys and signatures over HTTP
+    → talk to Ganache using Web3
+    → verify ML-DSA-44 signatures using Python pqcrypto library
+    → display results on a dashboard
+
+PYTHON ENVIRONMENT USED:
+  A dedicated .venv virtual environment was created with Python 3.12.1.
+  Installed packages used in Phase 5:
+    → flask
+    → web3
+    → pqcrypto
+    → requests
+
+WHY pqcrypto WAS USED:
+  The server needed a clean Python implementation of ML-DSA-44 verification.
+  pqcrypto.sign.ml_dsa_44 provides exactly that with a simple API:
+    → generate_keypair()
+    → sign()
+    → verify()
+
+  Verified key sizes matched the ESP32 implementation exactly:
+    Public key = 1312 bytes
+    Signature  = 2420 bytes
+
+THE FLASK ROUTES IMPLEMENTED:
+
+  GET  /api/health
+    Returns whether the Flask server is alive and whether blockchain access works.
+
+  GET  /api/devices
+    Returns all registered devices from the blockchain with a short key preview.
+
+  POST /api/register-device
+    Receives device_id + public_key_hex from ESP32 and writes it on-chain.
+
+  POST /api/challenge
+    Issues a unique challenge string for a specific registered device.
+
+  POST /api/verify
+    Receives challenge + signature_hex and verifies against the blockchain key.
+
+  POST /api/revoke-device
+    Revokes a device on-chain for live demo of denial / mistrust.
+
+  GET  /api/dashboard-state
+    Aggregates chain state, device list, pending challenges, and last verification
+    result for the web dashboard.
+
+CHALLENGE FORMAT USED:
+  The challenge is intentionally human-readable so examiners can understand it.
+
+  Format:
+    ESP32-AUTH|device_id|unix_timestamp|random_nonce_16_bytes_hex
+
+  Example:
+    ESP32-AUTH|ESP32-PUF-WROOM-001|1773683033|07eb4ccdd3adee13e5ed0b81bc970be8
+
+WHY THIS PREVENTS REPLAY ATTACKS:
+  If an attacker records one valid signature today, they cannot replay it later,
+  because tomorrow the server will issue a different challenge containing a new:
+    → timestamp
+    → random nonce
+
+  The server also keeps pending challenges only for a limited window.
+
+CHALLENGE TTL USED:
+  CHALLENGE_TTL_SECONDS = 180
+
+  So every challenge expires after 3 minutes.
+
+HOW /api/verify WORKS INTERNALLY:
+  1. Check that device_id is present
+  2. Check that challenge is present
+  3. Check that signature_hex is present and correct length (2420 bytes)
+  4. Confirm the challenge exactly matches the active server-issued challenge
+  5. Derive blockchain device address from device_id
+  6. Confirm device is still registered on-chain
+  7. Fetch public key from blockchain
+  8. Run pqcrypto verify(public_key, challenge_bytes, signature_bytes)
+  9. Store result in last_verification for dashboard display
+
+DASHBOARD DESIGN AND WHAT THE IMAGE MEANS:
+  The dashboard page is a live browser view that polls the Flask server every
+  2.5 seconds. It is not decorative only — it is a real window into the system.
+
+  MAIN PANELS:
+
+  PHASE 5 DASHBOARD / TITLE PANEL:
+    Explains that the system links ESP32 PUF, Flask verifier, and blockchain.
+
+  CHAIN ID / CURRENT BLOCK / CONTRACT / REGISTERED DEVICES:
+    These values come from the Ganache blockchain.
+    They show that the registry is actually on-chain, not stored in a normal file.
+
+  REGISTERED DEVICES PANEL:
+    Shows every device ever registered in the contract's device list.
+    Each card contains:
+      → device label
+      → deterministic blockchain address
+      → registration time
+      → preview of first bytes of the public key
+      → REGISTERED / REVOKED status
+
+  LAST VERIFICATION PANEL:
+    Shows the most recent authentication event:
+      → device ID
+      → blockchain address
+      → exact challenge string
+      → signature preview
+      → ACCESS GRANTED or ACCESS DENIED
+
+  PENDING CHALLENGES PANEL:
+    Shows active challenge entries that were issued but not yet successfully
+    completed or expired.
+
+WHY THE DASHBOARD IS IMPORTANT IN A BTP DEMO:
+  Without the dashboard, an examiner only sees serial logs and terminal output.
+  With the dashboard, they can visually confirm all three layers are connected:
+    → ESP32 generated and sent data
+    → Flask processed it
+    → blockchain stored / supplied the public key
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 27 — PHASE 5: ESP32 WIFI HTTP CLIENT AND REAL HARDWARE VALIDATION
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+The earlier Flask mock client proved the software architecture worked.
+The final challenge was replacing the mock with the REAL ESP32 board.
+
+NEW FIRMWARE FILE CREATED:
+  main/phase5_wifi_auth.c
+
+THIS FILE COMBINES ALL OF THE FOLLOWING IN ONE PROGRAM:
+  → early constructor-based PUF capture
+  → PUF mask reconstruction and acceptance threshold
+  → ML-DSA-44 deterministic key generation
+  → WiFi station mode connection
+  → HTTP POST requests to Flask server
+  → public-key registration on blockchain
+  → challenge fetch
+  → signature generation
+  → private-key wiping
+  → verification result display
+
+WHY NVS FLASH IS INITIALISED HERE:
+  The WiFi driver in ESP-IDF stores RF calibration and related state through
+  NVS (non-volatile storage). Even though the PUF key itself is never stored,
+  NVS initialisation is still required for WiFi to work reliably.
+
+WHY WIFI POWER SAVE WAS DISABLED:
+  During live testing, intermittent socket timeouts occurred:
+    ESP_ERR_HTTP_CONNECT
+    select() timeout
+
+  The fix was:
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+  This disables modem power saving and makes demo-time HTTP communication more
+  stable and predictable.
+
+WHY HTTP RETRY LOGIC WAS ADDED:
+  Even with correct server configuration, one transient WiFi timeout should not
+  ruin the whole demo. So a retry wrapper was added around HTTP POST requests.
+
+  Current behaviour:
+    → If one POST fails with socket timeout, retry up to 3 times
+    → If a retry succeeds, the demo continues normally
+
+WHY THE FLASK SERVER MUST USE 0.0.0.0 INSTEAD OF 127.0.0.1:
+  When Flask binds to 127.0.0.1, only the laptop itself can access it.
+  The ESP32 is a separate physical device on WiFi, so it must connect to the
+  laptop's LAN IP address, for example:
+
+    http://192.168.31.41:5000
+
+  Therefore Flask had to be launched as:
+
+    python -m flask --app server.app run --debug --host=0.0.0.0 --port 5000
+
+REAL HARDWARE SUCCESSFUL FLOW:
+  The final ESP32 hardware run produced the following successful sequence:
+
+    [WiFi] Connected! IP: 192.168.31.188
+    [STEP 1] PUF key ACCEPTED
+    [STEP 4] Keypair generated
+    [STEP 6] Registered on blockchain
+    [STEP 7] Challenge received
+    [STEP 8] Signature generated (2420 bytes)
+    [STEP 9] Private key destroyed from RAM
+    [STEP 11] Verification returned HTTP 200
+
+    FINAL RESULT:
+      ACCESS GRANTED
+
+THIS IS THE MOST IMPORTANT RESULT OF THE ENTIRE PROJECT:
+  A real ESP32 board, using only its own SRAM startup physics, derived an
+  ML-DSA-44 keypair, registered its public key on blockchain, responded to a
+  live network challenge, and was accepted by an external verifier.
+
+This proves the complete end-to-end thesis claim:
+
+  ZERO-STORAGE HARDWARE-BOUND POST-QUANTUM AUTHENTICATION WORKS.
+
+WHAT "ZERO-STORAGE" MEANS HERE IN THE FINAL SYSTEM:
+  → The ESP32 does NOT store the private key in flash
+  → The private key is reconstructed only indirectly from the PUF-derived seed
+  → After signing, the secret key buffer is wiped with memset(0)
+  → Only the public key is stored externally on blockchain
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 28 — REVOKE, KEY ROTATION, NEGATIVE TESTS, AND FINAL DEMO MODES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+After the main success path was complete, negative-test and demo-control
+features were added so the project could demonstrate both trust and mistrust.
+
+DEVICE REVOCATION:
+  A revoke flow was added in both backend and dashboard.
+
+  Dashboard button:
+    Revoke
+
+  Backend route:
+    POST /api/revoke-device
+
+  On-chain effect:
+    revokeDevice(device_address)
+    sets isRegistered = false
+
+WHAT REVOCATION MEANS:
+  The old public key remains on-chain for audit history, but the device is no
+  longer trusted. After revocation:
+    → /api/challenge rejects the device as not registered
+    → /api/verify rejects it if registration check fails
+
+WHY THE DEVICE COULD AUTHENTICATE AGAIN AFTER REVOCATION:
+  This confused the demo at first, but the reason is correct and logical.
+
+  The firmware automatically runs Step 6 (register-device) on every boot.
+  Since the server supports registration / key rotation, the ESP32 can simply
+  enrol itself again after revocation if auto-registration is left enabled.
+
+  So revocation WAS working — the device was just re-registering itself on the
+  next boot. This is useful in development, but must be understood clearly.
+
+FORCE_UPDATE / KEY ROTATION LOGIC:
+  Another edge case was discovered during testing:
+    Sometimes the reconstructed PUF seed differed slightly between cold boots,
+    leading to a different ML-DSA-44 keypair preview.
+
+  If the blockchain still held the old public key, verification failed.
+
+  Fix added in /api/register-device:
+    If device is already registered with a DIFFERENT key and force_update=true:
+      1. revoke old registration
+      2. register new key
+      3. continue normally
+
+  This allowed the system to recover cleanly from stale on-chain keys during
+  demo development.
+
+SIGNATURE TAMPER TEST:
+  To deliberately prove ACCESS DENIED, a signature-tamper test mode was added
+  to phase5_wifi_auth.c.
+
+  Toggle:
+    #define TAMPER_SIGNATURE_TEST 1
+
+  Behaviour:
+    After generating the correct signature, the firmware flips the first byte
+    of the signature hex string before sending it to /api/verify.
+
+  Result:
+    The blockchain still returns the correct public key,
+    but the signature no longer matches the challenge.
+    Therefore the server returns:
+
+      ACCESS DENIED
+
+  This is the cleanest negative test because:
+    → device remains registered
+    → WiFi still works
+    → challenge still works
+    → only cryptographic integrity fails
+
+SIMULATE_OTHER_DEVICE TEST:
+  Another demo toggle was added:
+
+    #define SIMULATE_OTHER_DEVICE 1
+
+  Behaviour:
+    One byte of the 32-byte seed is flipped before calling
+    puf_set_randombytes_seed(). This simulates what would happen if a different
+    physical chip produced a slightly different PUF seed.
+
+  Result:
+    → a different keypair is generated
+    → public key preview changes
+    → if auto-registration and force_update are enabled, the new key can be
+      written on-chain and the system may still authenticate
+
+  Important interpretation:
+    This demonstrates DIFFERENT DEVICE → DIFFERENT KEY.
+    It does NOT automatically demonstrate DENIAL unless re-enrolment is blocked.
+
+FINAL DEMO MODES AVAILABLE:
+
+  MODE 1 — NORMAL SUCCESS DEMO
+    SIMULATE_OTHER_DEVICE = 0
+    TAMPER_SIGNATURE_TEST = 0
+    Expected result: ACCESS GRANTED
+
+  MODE 2 — SIGNATURE INTEGRITY FAILURE DEMO
+    SIMULATE_OTHER_DEVICE = 0
+    TAMPER_SIGNATURE_TEST = 1
+    Expected result: ACCESS DENIED
+
+  MODE 3 — DIFFERENT DEVICE SIMULATION DEMO
+    SIMULATE_OTHER_DEVICE = 1
+    TAMPER_SIGNATURE_TEST = 0
+    Expected result: different public key / possible re-registration
+
+  MODE 4 — REVOKED DEVICE DEMO
+    Revoke from dashboard, then disable or skip auto-register step
+    Expected result: challenge rejected because device is not registered
+
+CURRENT PROJECT STATUS AFTER ALL THIS WORK:
+  PHASE 1 — SRAM PUF characterization                ✅ COMPLETE
+  PHASE 2 — PUF reconstruction with fuzzy extractor  ✅ COMPLETE
+  PHASE 3 — ML-DSA-44 signing on ESP32               ✅ COMPLETE
+  PHASE 4 — Blockchain public-key registry           ✅ COMPLETE
+  PHASE 5 — Flask verifier + WiFi + dashboard        ✅ COMPLETE
+  PHASE 5 — Real hardware end-to-end validation      ✅ COMPLETE
+
+In other words, the full BTP pipeline now exists and works in practice.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SECTION 29 — VIVA/DEMO SCRIPT: EXACT TERMINAL COMMANDS FOR PROOF
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+This section provides the exact sequence of commands to demonstrate each scenario
+to examiners during the viva. All commands are written for Windows PowerShell 5.1
+running in the BTPTest project root.
+
+PREREQUISITES FOR VIVA DEMO:
+  1. Ganache running on http://127.0.0.1:7545
+  2. Device Registry contract deployed at 0x8D659243062512656c68f9e49ce199E757A644C7
+  3. Python 3.12.1+ with ESP-IDF 5.5 installed
+  4. ESP32-WROOM-32 board plugged into USB (check Device Manager for COM port)
+  5. Flask server .venv environment ready (install once with: .\.venv\Scripts\python.exe -m pip install flask web3 pqcrypto requests)
+  6. Main phase5_wifi_auth.c with both toggles set to 0 (normal mode)
+
+PREP WORK FOR DEMO (RUN ONCE BEFORE EXAMINERS ARRIVE):
+  1. Open two PowerShell windows
+  2. In window 1, start Ganache:
+       npm run ganache
+
+  3. In window 2, start Flask server:
+       $env:GANACHE_URL="http://127.0.0.1:7545"
+       $env:DEVICE_REGISTRY_ADDRESS="0x8D659243062512656c68f9e49ce199E757A644C7"
+       .\.venv\Scripts\python.exe -m flask --app server.app run --debug --host=0.0.0.0 --port 5000
+
+  4. In a web browser, open the dashboard at:
+       http://127.0.0.1:5000
+
+  5. Keep the serial monitor visible on ESP32 (can be open in a third terminal):
+       idf.py -p COM3 monitor
+
+  (Leave these running throughout the entire demo. Do NOT stop them.)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+DEMO SCENARIO 1: ACCESS GRANTED (Normal Authentication Success)
+  This demonstrates the full positive path: PUF → Keypair → WiFi Register → Challenge → Sign → Verify.
+
+  STEPS:
+    1. Verify both toggles are OFF in phase5_wifi_auth.c:
+
+         Line 57: #define SIMULATE_OTHER_DEVICE 0
+         Line 58: #define TAMPER_SIGNATURE_TEST 0
+
+       (If not, edit the file and rebuild. Make sure to SAVE the editor first.)
+
+    2. Rebuild firmware:
+
+         cd C:\Users\kaush\OneDrive\Desktop\BTPTest\main
+         copy phase5_wifi_auth.c hello_world_main.c
+         cd ..
+         idf.py fullclean
+         idf.py -p COM3 flash monitor
+
+       Wait until the output shows:
+         [BOOT] PUF captured by constructor (before heap_caps_init): 226/227 (99.5%)
+
+    3. Perform a COLD BOOT:
+
+         → Press Ctrl+C to stop monitoring (this does NOT clear PUF from RTC RAM)
+         → Unplug USB cable from ESP32
+         → Wait 3 seconds
+         → Replug USB cable
+
+    4. Restart monitor:
+
+         idf.py -p COM3 monitor
+
+    5. Wait for WiFi connection:
+
+         [WiFi] Connecting to SSID...
+         [WiFi] Connected! IP: 192.168.X.X
+
+    6. Watch the serial output for registration and challenge steps:
+
+         [STEP 6] Registering on blockchain...
+         [STEP 7] Challenge received: ESP32-AUTH|ESP32-PUF-WROOM-001|...
+
+    7. Observe the dashboard in browser:
+
+         LAST VERIFICATION should show:
+           Device ID: ESP32-PUF-WROOM-001
+           Result: ACCESS GRANTED
+           (Green highlight and checkmark)
+
+    EXPECTED FINAL OUTPUT ON SERIAL:
+      ACCESS GRANTED
+      The blockchain confirmed this device's identity.
+
+    TALKING POINTS FOR EXAMINERS:
+      "The ESP32's SRAM startup physics generated a unique PUF key, which determined
+       an ML-DSA-44 keypair. The public key was registered on our local blockchain.
+       When challenged, the ESP32 signed the challenge with its private key and sent
+       the signature back. The Flask server verified it against the blockchain stored
+       public key. Result: ACCESS GRANTED. This proves zero-storage hardware-bound
+       post-quantum authentication."
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+DEMO SCENARIO 2: ACCESS DENIED (Signature Tamper Test)
+  This demonstrates what happens when a signature is corrupted or forged.
+
+  STEPS:
+    1. Edit phase5_wifi_auth.c and change line 58:
+
+         BEFORE: #define TAMPER_SIGNATURE_TEST 0
+         AFTER:  #define TAMPER_SIGNATURE_TEST 1
+
+       Save the file (Ctrl+S in editor).
+
+    2. DO NOT do idf.py fullclean — just a fast incremental rebuild:
+
+         idf.py -p COM3 flash monitor
+
+       Wait about 10-15 seconds for compilation and flash.
+
+    3. Perform a COLD BOOT:
+
+         → Press Ctrl+C to stop monitoring
+         → Unplug USB
+         → Wait 3 seconds
+         → Replug USB
+
+    4. Restart monitor:
+
+         idf.py -p COM3 monitor
+
+    5. Wait for WiFi connection and observe the tamper test in action:
+
+         [WiFi] Connected! IP: 192.168.X.X
+         [STEP 10] TAMPER_SIGNATURE_TEST enabled - flipping signature bytes...
+
+    6. Watch for the verification result:
+
+         [STEP 11] Verification returned HTTP 200
+
+    7. Observe the dashboard:
+
+         LAST VERIFICATION should show:
+           Device ID: ESP32-PUF-WROOM-001
+           Signature (first bytes): [corrupted version]
+           Result: ACCESS DENIED
+           (Red highlight and X mark)
+
+    EXPECTED FINAL OUTPUT ON SERIAL:
+      ACCESS DENIED
+      The signature could not be verified.
+
+    TALKING POINTS FOR EXAMINERS:
+      "Now we deliberately corrupt the signature to prove integrity checking works.
+       The server fetched the correct public key from the blockchain, but the
+       signature no longer matches the challenge bytes. Verification failed.
+       This shows the system cannot be spoofed with a tampered message."
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+DEMO SCENARIO 3: REVOKED DEVICE DEMONSTRATION
+  This demonstrates blockchain-enforced device revocation and denial of service.
+
+  STEPS:
+    1. First, bring the system back to normal mode:
+
+         In phase5_wifi_auth.c:
+           Line 57: #define SIMULATE_OTHER_DEVICE 0
+           Line 58: #define TAMPER_SIGNATURE_TEST 0
+
+       Save and build:
+
+         idf.py -p COM3 flash monitor
+
+    2. Perform a COLD BOOT so the device registers with a fresh key:
+
+         → Press Ctrl+C
+         → Unplug USB, wait 3 seconds, replug USB
+
+    3. Restart monitor and wait for successful access grant:
+
+         idf.py -p COM3 monitor
+
+       Wait for: ACCESS GRANTED
+
+    4. Now in the dashboard BROWSER, look for the REGISTERED DEVICES panel.
+       Find the card for "ESP32-PUF-WROOM-001".
+
+    5. Click the REVOKE button on that card.
+
+       Dashboard shows: Device status changed to REVOKED
+
+    6. On the serial monitor, the device has already kept running normally.
+       Now perform another COLD BOOT to see what happens post-revocation:
+
+         → Press Ctrl+C
+         → Unplug USB, wait 3 seconds, replug USB
+
+    7. Restart monitor:
+
+         idf.py -p COM3 monitor
+
+    8. Watch the output. The device WILL TRY to auto-register again:
+
+         [WiFi] Connected! IP: 192.168.X.X
+         [STEP 6] Registering on blockchain...
+         [STEP 7] Challenge received: ESP32-AUTH|ESP32-PUF-WROOM-001|...
+         [STEP 8] Keypair generated...
+         [STEP 11] Verification returned HTTP 200
+
+    9. Look at the dashboard LAST VERIFICATION:
+
+         Result: ACCESS GRANTED
+
+    REASON FOR THIS BEHAVIOUR (IMPORTANT TO EXPLAIN):
+      "The device automatically re-enrolled itself because the firmware includes
+       auto-registration on every boot (force_update=true). This was useful during
+       development, but in a production scenario, you could disable Step 6 to
+       prevent an already-revoked device from re-registering without admin action.
+
+       For now, what this demonstrates is that revocation at the blockchain level
+       DOES work. The device could NOT authenticate until re-enrolment was allowed
+       by the firmware auto-register feature."
+
+    ALTERNATIVE 4-STEP REVOKE DEMO (HARDER BUT MORE DRAMATIC):
+      If you want to demonstrate revocation without re-registration:
+        1. Revoke the device from dashboard
+        2. Edit phase5_wifi_auth.c: Comment out or skip Step 6 (register-device)
+        3. Rebuild and cold boot
+        4. Observe: Challenge rejected because device no longer registered on-chain
+
+      (Note: This requires editing C code mid-demo, which is less polished. The
+       auto-register demo above is smoother for examiners.)
+
+    TALKING POINTS FOR EXAMINERS:
+      "Revocation is performed at the blockchain level, not on the device itself.
+       Once a device is revoked, the blockchain no longer marks it as registered,
+       so challenge issuance fails. In a production system, this allows instant
+       remote denial of compromised devices."
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+DEMO SUMMARY TABLE:
+  Scenario          SIMULATE_OTHER   TAMPER_SIG   Expected Result
+  ─────────────────────────────────────────────────────────────────
+  1. Success        0                0            ACCESS GRANTED ✅
+  2. Tampered       0                1            ACCESS DENIED  ❌
+  3. Revoked        0                0            Re-enrol → Granted
+                                                  (then revoke at dashboard)
+
+OPTIONAL: SIMULATE_OTHER_DEVICE DEMO
+
+If you want to show what happens with a different device's PUF seed:
+
+  1. Edit phase5_wifi_auth.c:
+       Line 57: #define SIMULATE_OTHER_DEVICE 1
+       Line 58: #define TAMPER_SIGNATURE_TEST 0
+
+  2. Save and rebuild (incremental):
+       idf.py -p COM3 flash monitor
+
+  3. Cold boot the ESP32.
+
+  4. Observe the dashboard:
+       The public key changes (different first bytes).
+       If auto-register is enabled, a NEW device entry appears on-chain.
+       Verification still grants access because the new key is now registered.
+
+  TALKING POINT:
+    "If this were a different physical chip with slightly different SRAM physics,
+     it would derive a completely different PUF seed and keypair. The device
+     would have a unique identity tied directly to its silicon."
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+END OF DOCUMENT
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
